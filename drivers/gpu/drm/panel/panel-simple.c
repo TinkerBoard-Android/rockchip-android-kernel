@@ -96,7 +96,7 @@ extern int tinker_mcu_ili9881c_set_bright(int bright, int dsi_id);
 extern int tinker_mcu_ili9881c_screen_power_up(int dsi_id);
 extern int tinker_mcu_ili9881c_screen_power_off(int dsi_id);
 extern int tinker_mcu_ili9881c_is_connected(int dsi_id);
-//extern void tinker_ft5406_start_polling(int dsi_id);
+extern void tinker_ft5406_start_polling(int dsi_id);
 
 extern int lcd_size_flag[2];
 #endif
@@ -667,12 +667,6 @@ static int panel_simple_disable(struct drm_panel *panel)
 			msleep(p->desc->pwseq_delay.t5);//lvds power off to turn on lvds power
 	}
 
-	if (p->backlight) {
-		p->backlight->props.power = FB_BLANK_POWERDOWN;
-		p->backlight->props.state |= BL_CORE_FBBLANK;
-		backlight_update_status(p->backlight);
-	}
-
 	if (p->desc->delay.disable)
 		panel_simple_msleep(p->desc->delay.disable);
 
@@ -717,6 +711,13 @@ static int panel_simple_unprepare(struct drm_panel *panel)
 	if (!p->prepared)
 		return 0;
 
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	if (p->backlight) {
+		p->backlight->props.power = FB_BLANK_POWERDOWN;
+		p->backlight->props.state |= BL_CORE_FBBLANK;
+		backlight_update_status(p->backlight);
+	}
+#endif
 	if (p->desc->exit_seq) {
 		if (p->desc->cmd_type == CMD_TYPE_SPI) {
 			if (panel_simple_xfer_spi_cmd_seq(p, p->desc->exit_seq)) {
@@ -741,6 +742,13 @@ static int panel_simple_unprepare(struct drm_panel *panel)
 	ret = pm_runtime_put_autosuspend(panel->dev);
 	if (ret < 0)
 		return ret;
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	if (tinker_mcu_is_connected(p->dsi_id)) {
+		printk("tinker_mcu_screen_power_off\n");
+		tinker_mcu_screen_power_off(p->dsi_id);
+	}
+#endif
+
 	p->prepared = false;
 	pr_info("panel_simple_unprepare: p->prepared = %d ----\n", p->prepared);
 
@@ -779,6 +787,9 @@ static int panel_simple_prepare(struct drm_panel *panel)
 {
 	struct panel_simple *p = to_panel_simple(panel);
 	int ret;
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	int err = 0;
+#endif
 
 	pr_info("panel_simple_prepare: p->prepared = %d ++++\n", p->prepared);
 	/* Preparing when already prepared is a no-op */
@@ -821,6 +832,14 @@ static int panel_simple_prepare(struct drm_panel *panel)
 	if (p->desc->delay.init)
 		panel_simple_msleep(p->desc->delay.init);
 
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	if (p->desc->init_seq) {
+		if ((p->dsi) && !tinker_mcu_is_connected(p->dsi_id))
+			err = panel_simple_xfer_dsi_cmd_seq(p, p->desc->init_seq);
+		if (err)
+			dev_err(panel->dev, "failed to send init cmds seq\n");
+	}
+#else
 	if (p->desc->init_seq) {
 		if (p->desc->cmd_type == CMD_TYPE_SPI) {
 			if (panel_simple_xfer_spi_cmd_seq(p, p->desc->init_seq)) {
@@ -832,7 +851,7 @@ static int panel_simple_prepare(struct drm_panel *panel)
 				panel_simple_xfer_dsi_cmd_seq(p, p->desc->init_seq);
 		}
 	}
-
+#endif
 	p->prepared = true;
 	pr_info("panel_simple_prepare: p->prepared = %d ----\n", p->prepared);
 
@@ -842,11 +861,37 @@ static int panel_simple_prepare(struct drm_panel *panel)
 static int panel_simple_enable(struct drm_panel *panel)
 {
 	struct panel_simple *p = to_panel_simple(panel);
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	static bool the_first_time_rpi_enable = true;
+	int err = 0;
+#endif
 
 	pr_info("panel_simple_enable: p->enabled = %d ++++\n", p->enabled);
 	if (p->enabled)
 		return 0;
 
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	if (tinker_mcu_is_connected(p->dsi_id)) {
+		if (the_first_time_rpi_enable) {
+			the_first_time_rpi_enable = false;
+			backlight_disable(p->backlight);
+		}
+		tinker_mcu_screen_power_up(p->dsi_id);
+
+		panel_simple_msleep(20);
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_TINKER_FT5406)
+		tinker_ft5406_start_polling(p->dsi_id);
+#endif
+	}
+	if (p->desc->init_seq) {
+		if ((p->dsi) && tinker_mcu_is_connected(p->dsi_id)) {
+			err = panel_simple_xfer_dsi_cmd_seq(p, p->desc->init_seq);
+			msleep(200);
+		}
+		if (err)
+			dev_err(panel->dev, "panel_simple_enable:failed to send on cmds\n");
+	}
+#endif
 	if (lt9211_is_connected()) {
 		lt9211_bridge_enable(p->desc->pwseq_delay.t1);
 		if(lt9211_is_tinker3()) {
@@ -865,8 +910,8 @@ static int panel_simple_enable(struct drm_panel *panel)
 		panel_simple_msleep(p->desc->delay.enable);
 
 	if (p->backlight) {
-		p->backlight->props.power = FB_BLANK_POWERDOWN;
-		p->backlight->props.state |= BL_CORE_FBBLANK;
+		p->backlight->props.state &= ~BL_CORE_FBBLANK;
+		p->backlight->props.power = FB_BLANK_UNBLANK;
 		backlight_update_status(p->backlight);
 	}
 
@@ -1180,7 +1225,7 @@ static int panel_simple_probe(struct device *dev, const struct panel_desc *desc)
 			of_node_put(backlight);
 
 			if (!panel->backlight) {
-				dev_err(dev, "failed to get backlihgt");
+				dev_err(dev, "failed to get backlight");
 				return -EPROBE_DEFER;
 			}
 		}
@@ -1296,6 +1341,7 @@ static int panel_simple_probe(struct device *dev, const struct panel_desc *desc)
 	}
 
 	drm_panel_add(&panel->base);
+
 	pr_info("panel_simple_probe ----\n");
 
 	return 0;
@@ -5111,8 +5157,8 @@ static int panel_simple_of_get_desc_data(struct device *dev,
 		of_property_read_u32(np, "t6", &desc->pwseq_delay.t6);
 		of_property_read_u32(np, "t7", &desc->pwseq_delay.t7);
 
-		pr_info("panel_simple_dsi_of_get_desc_data t1=%d t2=%d t3=%d t4=%d t5=%d t6=%d t7=%d\n", 
-			desc->pwseq_delay.t1, desc->pwseq_delay.t2, desc->pwseq_delay.t3, desc->pwseq_delay.t4, 
+		pr_info("panel_simple_dsi_of_get_desc_data t1=%d t2=%d t3=%d t4=%d t5=%d t6=%d t7=%d\n",
+			desc->pwseq_delay.t1, desc->pwseq_delay.t2, desc->pwseq_delay.t3, desc->pwseq_delay.t4,
 			desc->pwseq_delay.t5, desc->pwseq_delay.t6, desc->pwseq_delay.t7);
 	}
 
@@ -5641,6 +5687,11 @@ static int panel_simple_dsi_probe(struct mipi_dsi_device *dsi)
 	{
 		dsi_panel = MIPI_DSI_WF80GSYAUMNG0;
 		pr_err("%s: WF80GSYAUMNG0 is connected\n", __func__);
+	}
+	else if (of_property_read_bool(np, "rpi_7inch-panel-exist"))
+	{
+		dsi_panel = MIPI_DSI_RPI_7INCH;
+		pr_err("%s: rpi_7inch is connected\n", __func__);
 	}
 	else
 	{

@@ -646,6 +646,11 @@ static unsigned int dw_mipi_dsi_calculate_lane_mpbs(struct dw_mipi_dsi_rockchip 
 			}
 		}
 	}
+#if IS_ENABLED(CONFIG_TINKER_MCU)
+	if(tinker_mcu_is_connected(dsi->id))
+		target_mbps = 696;
+#endif
+	printk("dw_mipi_dsi_get_lane_rate mode->clock=%d lane_rate=%u\n", mode->clock, target_mbps );
 
 	if (dsi->slave)
 		dsi->slave->lane_mbps = target_mbps;
