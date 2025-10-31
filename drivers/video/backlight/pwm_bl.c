@@ -155,7 +155,9 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 	int brightness = backlight_get_brightness(bl);
 	struct pwm_state state;
 
-	if ((brightness <= minimal_brightness) && (minimal_brightness > 0)) {
+	if (backlight_is_blank(bl))
+		brightness = 0;
+	else if ((brightness <= minimal_brightness) && (minimal_brightness > 0)) {
 		bl->props.brightness = minimal_brightness;
 		brightness = minimal_brightness;
 	}
