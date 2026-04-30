@@ -58,6 +58,12 @@ config ROCKCHIP_CSU
 	help
 	  This adds the clock subunit driver for Rockchip SoCs.
 
+config ROCKCHIP_DMC_DEBUG
+	tristate "ROCKCHIP DMC DEBUG Driver"
+	depends on ARCH_ROCKCHIP && HAVE_ARM_SMCCC
+	help
+	  This adds the dmc debug driver for the ROCKCHIP DMC.
+
 config ROCKCHIP_GRF
 	tristate "Rockchip General Register Files support"
 	help
@@ -71,6 +77,12 @@ config ROCKCHIP_HW_DECOMPRESS
 	help
 	  This driver support Decompress IP built-in Rockchip SoC, support
 	  LZ4, GZIP, ZLIB.
+
+config ROCKCHIP_HW_DECOMPRESS_TEST
+	bool "Rockchip Hw-Decompress test"
+	depends on ROCKCHIP_HW_DECOMPRESS
+	help
+	  Say yes here to enable decompress test
 
 config ROCKCHIP_HW_DECOMPRESS_USER
 	tristate "Rockchip HardWare Decompress User Interface Support"
@@ -186,8 +198,15 @@ config ROCKCHIP_LITE_ULTRA_SUSPEND
 
 config ROCKCHIP_SUSPEND_MODE
 	tristate "Rockchip suspend mode config"
+	depends on SUSPEND
 	help
 	  Say Y here if you want to set the suspend mode to the ATF.
+
+config ROCKCHIP_SUSPEND_DEBUG
+	bool "Rockchip suspend debug"
+	depends on ROCKCHIP_SUSPEND_MODE
+	help
+	  Say y here to enable rockchip suspend debug support.
 
 config ROCKCHIP_SYSTEM_MONITOR
 	tristate "Rockchip system monitor support"
@@ -255,10 +274,23 @@ config ROCKCHIP_DEBUG
 config ROCKCHIP_MINI_KERNEL
 	bool "Rockchip Mini Kernel support"
 	select NO_GKI
-	default y if CPU_RV1106 || CPU_RV1126
+	default y if CPU_RV1103B || CPU_RV1106 || CPU_RV1126
 	help
 	  Say y here to enable Rockchip mini kernel support.
 	  This option make the kernel size smaller.
+
+if ROCKCHIP_MINI_KERNEL
+
+config ROCKCHIP_KMALLOC_NO_USE_ARCH_DMA_MINALIGN
+	bool "Rockchip kmalloc no use ARCH_DMA_MINALIGN"
+	default y if CPU_RV1103B || CPU_RV1106 || CPU_RV1126
+	help
+	  Say y here to make ARCH_KMALLOC_MINALIGN != ARCH_DMA_MINALIGN
+	  This option can save kmalloc memory but break drivers which
+	  assume kmalloc returned memory is aligned for DMA.
+	  If unsure, say N.
+
+endif
 
 config ROCKCHIP_THUNDER_BOOT
 	bool "Rockchip Thunder Boot support"
@@ -334,6 +366,13 @@ config RK_MEMBLOCK_PROCFS
 	  Extend memblock procfs to show size of each memblock, and shows the
 	  result of total size by KiB format.
 
+config RK_ZONEINFO_PROCFS
+	bool "Zoneinfo procfs support"
+	depends on PROC_FS
+	help
+	  Dump all zone information.
+
+source "drivers/soc/rockchip/aoa_middleware/Kconfig"
 source "drivers/soc/rockchip/minidump/Kconfig"
 
 endmenu

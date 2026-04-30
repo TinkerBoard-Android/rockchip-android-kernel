@@ -52,6 +52,26 @@
  *     2. mode vc initialization when vc-array isn't configured
  *     3. fix the issue of mutex deadlock during hot plug
  *
+ * V3.07.00
+ *     1. v4l2 ioctl add command to support quick stream setting
+ *     2. dev_pm_ops add suspend and resume for system sleep
+ *
+ * V3.08.00
+ *     1. wait link lock stable when hot plug is detected
+ *     2. link get lock state retry if i2c error
+ *
+ * V3.09.00
+ *     1. if remote camera not connected, hot plug state check timer working,
+ *        fix the issue of mutex deadlock when stream off.
+ *
+ * V3.09.01
+ *     1. initialize controls using v4l2_ctrl_s_ctrl instead of __v4l2_ctrl_s_ctrl,
+ *        fix lockdep debug warning.
+ *     2. fix compile warning when MAXIM2C_LOCAL_DES_ON_OFF_EN enable.
+ *
+ * V3.10.00
+ *     1. local pwdn on/off enable replace MAXIM4C_LOCAL_DES_ON_OFF_EN with local_power_off_enable
+ *
  */
 #include <linux/clk.h>
 #include <linux/i2c.h>
@@ -79,7 +99,7 @@
 
 #include "maxim2c_api.h"
 
-#define DRIVER_VERSION			KERNEL_VERSION(3, 0x06, 0x00)
+#define DRIVER_VERSION			KERNEL_VERSION(3, 0x10, 0x00)
 
 #define MAXIM2C_NAME			"maxim2c"
 
@@ -206,7 +226,7 @@ static void maxim2c_hot_plug_state_check_work(struct work_struct *work)
 	maxim2c_t *maxim2c =
 		container_of(hot_plug_work, struct maxim2c, hot_plug_work);
 	struct device *dev = &maxim2c->client->dev;
-	u8 curr_lock_state = 0, last_lock_state = 0, link_lock_change = 0;
+	u8 curr_lock_state = 0, retry_lock_state = 0, last_lock_state = 0, link_lock_change = 0;
 	u8 link_enable_mask = 0, link_id = 0;
 
 	dev_dbg(dev, "%s\n", __func__);
@@ -222,13 +242,25 @@ static void maxim2c_hot_plug_state_check_work(struct work_struct *work)
 	if ((maxim2c->hot_plug_state == MAXIM2C_HOT_PLUG_OUT)
 			&& (last_lock_state == link_enable_mask)) {
 		// i2c mux enable: disable all remote channel
+		dev_info(dev, "disable all remote channel\n");
 		maxim2c_i2c_mux_enable(maxim2c, 0x00);
 	}
 
 	curr_lock_state = maxim2c_link_get_lock_state(maxim2c, link_enable_mask);
+	// Link lock state maybe detect error when hot plug, first check i2c io status
+	if (curr_lock_state != last_lock_state) {
+		// delay 100ms for link lock stable
+		usleep_range(100000, 110000);
+		retry_lock_state = maxim2c_link_get_lock_state(maxim2c, link_enable_mask);
+		if (retry_lock_state != curr_lock_state) {
+			dev_info(dev, "link lock retry: 0x%02x -> 0x%02x\n",
+					curr_lock_state, retry_lock_state);
+			curr_lock_state = retry_lock_state;
+		}
+	}
 	link_lock_change = (last_lock_state ^ curr_lock_state);
 	if (link_lock_change) {
-		dev_dbg(dev, "lock state: current = 0x%02x, last = 0x%02x\n",
+		dev_info(dev, "lock state: current = 0x%02x, last = 0x%02x\n",
 			curr_lock_state, last_lock_state);
 
 		maxim2c_hot_plug_event_report(maxim2c, curr_lock_state);
@@ -390,39 +422,81 @@ static void maxim2c_device_power_off(maxim2c_t *maxim2c)
 
 static int maxim2c_runtime_resume(struct device *dev)
 {
-#if MAXIM2C_LOCAL_DES_ON_OFF_EN
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	maxim2c_t *maxim2c = v4l2_get_subdevdata(sd);
-	int ret = 0;
 
-	ret |= maxim2c_device_power_on(maxim2c);
+	if (maxim2c->local_power_off_enable == 0)
+		return 0;
 
-	return ret;
-#else
-	return 0;
-#endif /* MAXIM2C_LOCAL_DES_ON_OFF_EN */
+	dev_info(dev, "maxim2c runtime resume\n");
+
+	return maxim2c_device_power_on(maxim2c);
 }
 
 static int maxim2c_runtime_suspend(struct device *dev)
 {
-#if MAXIM2C_LOCAL_DES_ON_OFF_EN
+	struct i2c_client *client = to_i2c_client(dev);
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	maxim2c_t *maxim2c = v4l2_get_subdevdata(sd);
+
+	if (maxim2c->local_power_off_enable == 0)
+		return 0;
+
+	dev_info(dev, "maxim2c runtime suspend\n");
+
+	maxim2c_device_power_off(maxim2c);
+
+	return 0;
+}
+
+static int __maybe_unused maxim2c_resume(struct device *dev)
+{
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	maxim2c_t *maxim2c = v4l2_get_subdevdata(sd);
 	int ret = 0;
 
-	maxim2c_device_power_off(maxim2c);
+	if (maxim2c->local_power_off_enable != 0)
+		return 0;
 
-	return ret;
+	dev_info(dev, "maxim2c resume\n");
+
+#if MAXIM2C_TEST_PATTERN
+	ret = maxim2c_pattern_hw_init(maxim2c);
+	if (ret) {
+		dev_err(dev, "test pattern hw init error\n");
+		return ret;
+	}
 #else
+	ret = maxim2c_module_hw_init(maxim2c);
+	if (ret) {
+		dev_err(dev, "maxim2c module hw init error\n");
+		return ret;
+	}
+#endif /* MAXIM2C_TEST_PATTERN */
+
 	return 0;
-#endif /* MAXIM2C_LOCAL_DES_ON_OFF_EN */
+}
+
+static int __maybe_unused maxim2c_suspend(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	maxim2c_t *maxim2c = v4l2_get_subdevdata(sd);
+
+	if (maxim2c->local_power_off_enable != 0)
+		return 0;
+
+	dev_info(dev, "maxim2c suspend\n");
+
+	return 0;
 }
 
 static const struct dev_pm_ops maxim2c_pm_ops = {
 	SET_RUNTIME_PM_OPS(
 		maxim2c_runtime_suspend, maxim2c_runtime_resume, NULL)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(maxim2c_suspend, maxim2c_resume)
 };
 
 static void maxim2c_module_data_init(maxim2c_t *maxim2c)
@@ -485,6 +559,12 @@ static int maxim2c_module_parse_dt(maxim2c_t *maxim2c)
 
 		of_node_put(node);
 		return -ENODEV;
+	}
+
+	ret = of_property_read_u32(node, "local-power-off-enable", &value);
+	if (ret == 0) {
+		dev_info(dev, "local-power-off-enable property: %d\n", value);
+		maxim2c->local_power_off_enable = value;
 	}
 
 	ret = of_property_read_u32(node, "remote-routing-to-isp", &value);
@@ -726,13 +806,13 @@ static int maxim2c_probe(struct i2c_client *client,
 #if MAXIM2C_TEST_PATTERN
 	ret = maxim2c_pattern_data_init(maxim2c);
 	if (ret)
-		goto err_power_off;
+		goto err_subdev_deinit;
 
-#if (MAXIM2C_LOCAL_DES_ON_OFF_EN == 0)
-	ret = maxim2c_pattern_hw_init(maxim2c);
-	if (ret)
-		goto err_power_off;
-#endif /* MAXIM2C_LOCAL_DES_ON_OFF_EN */
+	if (maxim2c->local_power_off_enable == 0) {
+		ret = maxim2c_pattern_hw_init(maxim2c);
+		if (ret)
+			goto err_subdev_deinit;
+	}
 
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
@@ -745,11 +825,11 @@ static int maxim2c_probe(struct i2c_client *client,
 	maxim2c_module_data_init(maxim2c);
 	maxim2c_module_parse_dt(maxim2c);
 
-#if (MAXIM2C_LOCAL_DES_ON_OFF_EN == 0)
-	ret = maxim2c_module_hw_init(maxim2c);
-	if (ret)
-		goto err_subdev_deinit;
-#endif /* MAXIM2C_LOCAL_DES_ON_OFF_EN */
+	if (maxim2c->local_power_off_enable == 0) {
+		ret = maxim2c_module_hw_init(maxim2c);
+		if (ret)
+			goto err_subdev_deinit;
+	}
 
 	ret = maxim2c_i2c_mux_init(maxim2c);
 	if (ret)

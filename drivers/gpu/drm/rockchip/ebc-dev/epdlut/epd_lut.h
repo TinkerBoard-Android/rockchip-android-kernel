@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2020 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2020 Rockchip Electronics Co., Ltd.
  *
  * Author: Zorro Liu <zorro.liu@rock-chips.com>
  */
 
 #ifndef EPD_LUT_H
 #define EPD_LUT_H
+
+#define MAXFRAME    255
+
+#define FRAME_STEP 10
+#define REPAIR_LEVEL_MAX 7
+#define REPAIR_NUM_MAX (REPAIR_LEVEL_MAX * FRAME_STEP + 2)
+#define LAST_FRAME_NUM(x) (x > REPAIR_LEVEL_MAX ? REPAIR_NUM_MAX : (x * FRAME_STEP + 2))
 
 #define WF_4BIT	16
 #define WF_5BIT	32
@@ -27,6 +34,9 @@ enum epd_lut_type {
 	WF_TYPE_AUTO,	// like GC16, rk define
 	WF_TYPE_RK_GLR16, // for part regal mode
 	WF_TYPE_RK_GLD16, // for part regal mode
+	WF_TYPE_RK_GL16, // for part gl16 mode
+	WF_TYPE_RK_GC16, // for part gc16 mode
+	WF_TYPE_RK_FULL, // for full mode
 	WF_TYPE_MAX,
 	WF_TYPE_GRAY16,
 };
@@ -43,22 +53,31 @@ struct epd_lut_data {
 int epd_lut_from_mem_init(void *waveform);
 int epd_lut_from_file_init(struct device *dev, void *waveform, int size);
 const char *epd_lut_get_wf_version(void);
-int epd_lut_get(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperture, int pic, int regal_pix);
+int epd_lut_get_wf_bit(void);
+int epd_lut_get(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperature, int pic, int wf_fix, int regal_pix);
+int epd_lut_get_original(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperature, int pic);
 
 //you can change overlay lut mode here
 int epd_overlay_lut(void);
+int epd_gray2_last_repair(u8 *wf_table);
+int epd_overlay_gray2_repair(u8 *wf_table, int frame_num);
+int epd_regal_repair(u8 *wf_table, int frame_num);
 
 /*
  * PVI Waveform Interfaces
  */
 int pvi_wf_input(void *waveform_file);
+int pvi_wf_add_custom_mode_table(u8 *table, int size);
 const char *pvi_wf_get_version(void);
-int pvi_wf_get_lut(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperture, int pic, int regal_pix);
+int pvi_wf_get_wf_bit(void);
+int pvi_wf_get_lut(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperature, int pic, int wf_fix, int regal_pix);
+int pvi_wf_get_original_lut(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperature, int pic);
 
 /*
  * RKF Waveform Interfaces
  */
 int rkf_wf_input(void *waveform_file);
 const char *rkf_wf_get_version(void);
-int rkf_wf_get_lut(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperture, int pic, int regal_pix);
+int rkf_wf_get_wf_bit(void);
+int rkf_wf_get_lut(struct epd_lut_data *output, enum epd_lut_type lut_type, int temperature, int pic, int wf_fix, int regal_pix);
 #endif

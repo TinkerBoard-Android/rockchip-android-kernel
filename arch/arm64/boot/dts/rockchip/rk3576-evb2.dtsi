@@ -10,13 +10,14 @@
 
 /delete-node/ &leds;
 /delete-node/ &gt1x;
+/delete-node/ &hynitron;
 
 / {
 	es8388_sound: es8388-sound {
 		status = "okay";
 		compatible = "rockchip,multicodecs-card";
 		rockchip,card-name = "rockchip-es8388";
-		hp-det-gpio = <&gpio0 RK_PD3 GPIO_ACTIVE_LOW>;
+		hp-det-gpio = <&gpio1 RK_PD5 GPIO_ACTIVE_LOW>;
 		io-channels = <&saradc 3>;
 		io-channel-names = "adc-detect";
 		keyup-threshold-microvolt = <1800000>;
@@ -162,15 +163,6 @@
 		regulator-min-microvolt = <1200000>;
 		regulator-max-microvolt = <1200000>;
 		vin-supply = <&vcc_sys>;
-	};
-
-	vcc3v3_lcd_n: vcc3v3-lcd0-n {
-		compatible = "regulator-fixed";
-		regulator-name = "vcc3v3_lcd0_n";
-		regulator-boot-on;
-		enable-active-high;
-		gpio = <&gpio0 RK_PC6 GPIO_ACTIVE_HIGH>;
-		vin-supply = <&vcc_3v3_s0>;
 	};
 
 	vcc3v3_image_pwren: image-pwren {
@@ -415,6 +407,8 @@
 
 &sai1 {
 	status = "okay";
+	rockchip,sai-rx-route = <1 0 2 3>;
+	rockchip,sai-tx-route = <1 0 2 3>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&sai1m0_lrck
 		     &sai1m0_sclk
@@ -462,6 +456,12 @@
 	status = "okay";
 };
 
+&ufs {
+	vcc-supply = <&vcc_ufs_s0>;
+	vccq-supply = <&vcc1v2_ufs_vccq_s0>;
+	vccq2-supply = <&vcc1v8_ufs_vccq2_s0>;
+};
+
 &u2phy0_otg {
 	vbus-supply = <&vcc5v0_otg>;
 	status = "okay";
@@ -505,7 +505,7 @@
 
 	headphone {
 		hp_det: hp-det {
-			rockchip,pins = <1 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;
+			rockchip,pins = <1 RK_PD5 RK_FUNC_GPIO &pcfg_pull_up>;
 		};
 	};
 
@@ -571,4 +571,3 @@
 	wifi_chip_type = "ap6398s";
 	status = "okay";
 };
-

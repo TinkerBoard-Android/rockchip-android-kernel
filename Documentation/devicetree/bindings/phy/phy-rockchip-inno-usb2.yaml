@@ -25,6 +25,7 @@ properties:
       - rockchip,rk3588-usb2phy
       - rockchip,rv1106-usb2phy
       - rockchip,rv1108-usb2phy
+      - rockchip,rv1126b-usb2phy
 
   reg:
     maxItems: 1
@@ -159,6 +160,16 @@ properties:
        $ref: /schemas/types.yaml#/definitions/flag
        description: when set, check the vbus status from grf con for Type-C
          interface. It's used when the vbusdet pin is always pulled up.
+
+     rockchip,gpio-vbus-det:
+       $ref: /schemas/types.yaml#/definitions/flag
+       description: when set, indicates that the otg port will use a gpio
+         for USB vbus detection.
+
+     rockchip,gpio-id-det:
+       $ref: /schemas/types.yaml#/definitions/flag
+       description: when set, indicates that the otg port will use a gpio
+         for USB id detection.
 
      rockchip,sel-pipe-phystatus:
        $ref: /schemas/types.yaml#/definitions/flag

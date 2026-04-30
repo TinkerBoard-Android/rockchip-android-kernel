@@ -1039,7 +1039,7 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	struct capture_fmt *isp_fmt = &stream->out_isp_fmt;
 	unsigned long lock_flags = 0;
 	struct rkisp_buffer *buf = NULL;
-	u32 i;
+	u32 i, seq;
 
 	if (stream->id == RKISP_STREAM_VIR)
 		return 0;
@@ -1081,22 +1081,51 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 			goto end;
 		}
 
+		rkisp_dmarx_get_frame(dev, &seq, NULL, &ns, !dev->is_aiisp_en);
+		if (!ns)
+			ns = ktime_get_ns();
+
 		for (i = 0; i < isp_fmt->mplanes; i++) {
 			u32 payload_size = stream->out_fmt.plane_fmt[i].sizeimage;
 
 			vb2_set_plane_payload(vb2_buf, i, payload_size);
-		}
+			if (stream->is_attach_info && i == isp_fmt->mplanes - 1) {
+				struct rkisp_frame_info *info = buf->vaddr[i] + payload_size;
+				struct sensor_exposure_cfg *exp = &dev->params_vdev.exposure;
 
-		rkisp_dmarx_get_frame(dev, &i, NULL, &ns, true);
-		if (!ns)
-			ns = ktime_get_ns();
-		buf->vb.sequence = i;
-		buf->vb.vb2_buf.timestamp = ns;
+				info->seq = seq;
+				info->hdr = 0;
+				info->timestamp = IS_HDR_RDBK(dev->rd_mode) ? ns : dev->vicap_sof.timestamp;
+				info->rolling_shutter_skew = exp->linear_exp.rolling_shutter_skew;
+				info->sensor_exposure_time = exp->linear_exp.coarse_integration_time;
+				info->sensor_analog_gain = exp->linear_exp.analog_gain_code_global;
+				info->sensor_digital_gain = exp->linear_exp.digital_gain_global;
+				info->isp_digital_gain = exp->linear_exp.isp_digital_gain;
+				if (dev->rd_mode == HDR_RDBK_FRAME2 ||
+				    dev->rd_mode == HDR_FRAMEX2_DDR ||
+				    dev->rd_mode == HDR_LINEX2_DDR) {
+					info->hdr = 1;
+					info->rolling_shutter_skew = exp->hdr_exp[0].rolling_shutter_skew;
+
+					info->sensor_exposure_time = exp->hdr_exp[0].coarse_integration_time;
+					info->sensor_analog_gain = exp->hdr_exp[0].analog_gain_code_global;
+					info->sensor_digital_gain = exp->hdr_exp[0].digital_gain_global;
+					info->isp_digital_gain = exp->hdr_exp[0].isp_digital_gain;
+
+					info->sensor_exposure_time_l = exp->hdr_exp[1].coarse_integration_time;
+					info->sensor_analog_gain_l = exp->hdr_exp[1].analog_gain_code_global;
+					info->sensor_digital_gain_l = exp->hdr_exp[1].digital_gain_global;
+					info->isp_digital_gain_l = exp->hdr_exp[1].isp_digital_gain;
+				}
+			}
+		}
+		buf->vb.sequence = seq;
+		vb2_buf->timestamp = ns;
 		ns = ktime_get_ns();
 		stream->dbg.interval = ns - stream->dbg.timestamp;
-		stream->dbg.delay = ns - dev->isp_sdev.frm_timestamp;
+		stream->dbg.delay = ns - vb2_buf->timestamp;
 		stream->dbg.timestamp = ns;
-		stream->dbg.id = i;
+		stream->dbg.id = seq;
 
 		if (vir->streaming && vir->conn_id == stream->id) {
 			spin_lock_irqsave(&vir->vbq_lock, lock_flags);
@@ -1147,7 +1176,9 @@ static void rkisp_stream_stop(struct rkisp_stream *stream)
 		stream->ops->disable_mi(stream);
 	if (IS_HDR_RDBK(dev->rd_mode)) {
 		spin_lock_irqsave(&dev->hw_dev->rdbk_lock, lock_flags);
-		if (dev->hw_dev->cur_dev_id != dev->dev_id || dev->hw_dev->is_idle) {
+		if (dev->hw_dev->cur_dev_id != dev->dev_id ||
+		    (!dev->is_aiisp_en && dev->hw_dev->is_idle) ||
+		    (dev->is_aiisp_en && dev->hw_dev->is_be_idle)) {
 			is_wait = false;
 			if (stream->ops->disable_mi)
 				stream->ops->disable_mi(stream);
@@ -1238,6 +1269,9 @@ static int rkisp_queue_setup(struct vb2_queue *queue,
 			plane_fmt->sizeimage / height *
 			ALIGN(height, 16) :
 			plane_fmt->sizeimage;
+		/* attach information size */
+		if (stream->is_attach_info && i == isp_fmt->mplanes - 1)
+			sizes[i] += sizeof(struct rkisp_frame_info);
 	}
 
 	rkisp_chk_tb_over(dev);
@@ -1387,110 +1421,16 @@ end:
 	mutex_unlock(&dev->hw_dev->dev_lock);
 }
 
-static void vir_cpy_image(struct work_struct *work)
-{
-	struct rkisp_vir_cpy *cpy =
-	container_of(work, struct rkisp_vir_cpy, work);
-	struct rkisp_stream *vir = cpy->stream;
-	struct rkisp_buffer *src_buf = NULL;
-	unsigned long lock_flags = 0;
-	u32 i;
-
-	v4l2_dbg(1, rkisp_debug, &vir->ispdev->v4l2_dev,
-		 "%s enter\n", __func__);
-
-	vir->streaming = true;
-	spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-	if (!list_empty(&cpy->queue)) {
-		src_buf = list_first_entry(&cpy->queue,
-				struct rkisp_buffer, queue);
-		list_del(&src_buf->queue);
-	}
-	spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-
-	while (src_buf || vir->streaming) {
-		if (vir->stopping || !vir->streaming)
-			goto end;
-
-		if (!src_buf)
-			wait_for_completion(&cpy->cmpl);
-
-		vir->frame_end = false;
-		spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-
-		if (!src_buf && !list_empty(&cpy->queue)) {
-			src_buf = list_first_entry(&cpy->queue,
-					struct rkisp_buffer, queue);
-			list_del(&src_buf->queue);
-		}
-
-		if (src_buf && !vir->curr_buf && !list_empty(&vir->buf_queue)) {
-			vir->curr_buf = list_first_entry(&vir->buf_queue,
-					struct rkisp_buffer, queue);
-			list_del(&vir->curr_buf->queue);
-		}
-		spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-
-		if (!vir->curr_buf || !src_buf)
-			goto end;
-
-		for (i = 0; i < vir->out_isp_fmt.mplanes; i++) {
-			u32 payload_size = vir->out_fmt.plane_fmt[i].sizeimage;
-			void *src = vb2_plane_vaddr(&src_buf->vb.vb2_buf, i);
-			void *dst = vb2_plane_vaddr(&vir->curr_buf->vb.vb2_buf, i);
-
-			if (!src || !dst)
-				break;
-			vb2_set_plane_payload(&vir->curr_buf->vb.vb2_buf, i, payload_size);
-			memcpy(dst, src, payload_size);
-		}
-
-		vir->curr_buf->vb.sequence = src_buf->vb.sequence;
-		vir->curr_buf->vb.vb2_buf.timestamp = src_buf->vb.vb2_buf.timestamp;
-		vb2_buffer_done(&vir->curr_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		vir->curr_buf = NULL;
-end:
-		if (src_buf)
-			vb2_buffer_done(&src_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		src_buf = NULL;
-		spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-
-		if (!list_empty(&cpy->queue)) {
-			src_buf = list_first_entry(&cpy->queue,
-					struct rkisp_buffer, queue);
-			list_del(&src_buf->queue);
-		} else if (vir->stopping) {
-			vir->streaming = false;
-		}
-
-		spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-	}
-
-	vir->frame_end = true;
-
-	if (vir->stopping) {
-		vir->stopping = false;
-		vir->streaming = false;
-		wake_up(&vir->done);
-	}
-
-	v4l2_dbg(1, rkisp_debug, &vir->ispdev->v4l2_dev,
-		 "%s exit\n", __func__);
-}
-
 static int rkisp_stream_start(struct rkisp_stream *stream)
 {
 	struct rkisp_device *dev = stream->ispdev;
 	struct v4l2_device *v4l2_dev = &dev->v4l2_dev;
-	bool async = false;
+	bool async = (dev->isp_state & ISP_STOP) ? false : true;
 	int ret;
 
 	stream->need_scl_upd = false;
 	if (stream->id == RKISP_STREAM_LDC)
 		goto skip;
-
-	async = (dev->cap_dev.stream[RKISP_STREAM_MP].streaming ||
-		 dev->cap_dev.stream[RKISP_STREAM_SP].streaming);
 
 	/*
 	 * can't be async now, otherwise the latter started stream fails to
@@ -1536,7 +1476,7 @@ rkisp_start_streaming(struct vb2_queue *queue, unsigned int count)
 		struct rkisp_stream *t = &dev->cap_dev.stream[stream->conn_id];
 
 		if (t->streaming) {
-			INIT_WORK(&dev->cap_dev.vir_cpy.work, vir_cpy_image);
+			INIT_WORK(&dev->cap_dev.vir_cpy.work, rkisp_stream_vir_cpy_image);
 			init_completion(&dev->cap_dev.vir_cpy.cmpl);
 			INIT_LIST_HEAD(&dev->cap_dev.vir_cpy.queue);
 			dev->cap_dev.vir_cpy.stream = stream;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2022 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2022 Rockchip Electronics Co., Ltd.
  * Author: Elaine Zhang <zhangqing@rock-chips.com>
  */
 
@@ -891,8 +891,6 @@ static struct rockchip_clk_branch rv1106_clk_branches[] __initdata = {
 			RV1106_VOCLKSEL_CON(2), 1, 6, DFLAGS),
 	GATE(CLK_MACPHY, "clk_macphy", "xin24m", 0,
 			RV1106_VOCLKGATE_CON(2), 13, GFLAGS),
-	GATE(CLK_OTPC_ARB, "clk_otpc_arb", "xin24m", 0,
-			RV1106_VOCLKGATE_CON(2), 11, GFLAGS),
 	GATE(PCLK_OTPC_NS, "pclk_otpc_ns", "pclk_vo_root", 0,
 			RV1106_VOCLKGATE_CON(2), 3, GFLAGS),
 	GATE(CLK_SBPI_OTPC_NS, "clk_sbpi_otpc_ns", "xin24m", 0,
@@ -902,15 +900,11 @@ static struct rockchip_clk_branch rv1106_clk_branches[] __initdata = {
 			RV1106_VOCLKGATE_CON(2), 6, GFLAGS),
 	GATE(PCLK_OTPC_S, "pclk_otpc_s", "pclk_vo_root", 0,
 			RV1106_VOCLKGATE_CON(2), 7, GFLAGS),
-	GATE(CLK_SBPI_OTPC_S, "clk_sbpi_otpc_s", "xin24m", 0,
-			RV1106_VOCLKGATE_CON(2), 9, GFLAGS),
 	COMPOSITE_NOMUX(CLK_USER_OTPC_S, "clk_user_otpc_s", "xin24m", 0,
 			RV1106_VOCLKSEL_CON(3), 13, 3, DFLAGS,
 			RV1106_VOCLKGATE_CON(2), 10, GFLAGS),
 	GATE(PCLK_OTP_MASK, "pclk_otp_mask", "pclk_vo_root", 0,
 			RV1106_VOCLKGATE_CON(2), 14, GFLAGS),
-	GATE(CLK_PMC_OTP, "clk_pmc_otp", "clk_sbpi_otpc_s", 0,
-			RV1106_VOCLKGATE_CON(2), 15, GFLAGS),
 	GATE(HCLK_RGA2E, "hclk_rga2e", "hclk_vo_root", 0,
 			RV1106_VOCLKGATE_CON(0), 7, GFLAGS),
 	GATE(ACLK_RGA2E, "aclk_rga2e", "aclk_vo_root", 0,
@@ -978,7 +972,7 @@ static struct rockchip_clk_branch rv1106_grf_clk_branches[] __initdata = {
 static void __iomem *rv1106_cru_base;
 static struct rockchip_clk_provider *grf_ctx, *cru_ctx;
 
-void rv1106_dump_cru(void)
+static void rv1106_dump_cru(void)
 {
 	if (rv1106_cru_base) {
 		pr_warn("CRU:\n");
@@ -987,7 +981,6 @@ void rv1106_dump_cru(void)
 			       0x588, false);
 	}
 }
-EXPORT_SYMBOL_GPL(rv1106_dump_cru);
 
 static void _cru_pvtpll_calibrate(int count_offset, int length_offset, int target_rate)
 {
@@ -1142,17 +1135,6 @@ static void rockchip_rv1106_pvtpll_init(struct rockchip_clk_provider *ctx)
 	queue_delayed_work(system_freezable_wq, &pvtpll_calibrate_work, msecs_to_jiffies(300));
 }
 
-static int rv1106_clk_panic(struct notifier_block *this,
-			    unsigned long ev, void *ptr)
-{
-	rv1106_dump_cru();
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block rv1106_clk_panic_block = {
-	.notifier_call = rv1106_clk_panic,
-};
-
 static void __init rv1106_clk_init(struct device_node *np)
 {
 	struct rockchip_clk_provider *ctx;
@@ -1201,8 +1183,8 @@ static void __init rv1106_clk_init(struct device_node *np)
 
 	rockchip_clk_of_add_provider(np, ctx);
 
-	atomic_notifier_chain_register(&panic_notifier_list,
-				       &rv1106_clk_panic_block);
+	if (!rk_dump_cru)
+		rk_dump_cru = rv1106_dump_cru;
 }
 
 CLK_OF_DECLARE(rv1106_cru, "rockchip,rv1106-cru", rv1106_clk_init);

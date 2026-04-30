@@ -3,7 +3,7 @@
  *
  * Serial Debugger Interface for Rockchip
  *
- * Copyright (C) 2012 ROCKCHIP, Inc.
+ * Copyright (C) 2012 Rockchip Electronics Co., Ltd.
  * Copyright (C) 2008 Google, Inc.
  *
  * This software is licensed under the terms of the GNU General Public
@@ -67,6 +67,7 @@ struct rk_fiq_debugger {
 
 static int rk_fiq_debugger_id;
 static int serial_hwirq;
+static int irq_mode;
 
 #ifdef CONFIG_FIQ_DEBUGGER_TRUST_ZONE
 static bool tf_fiq_sup;
@@ -232,8 +233,8 @@ static void debug_flush(struct platform_device *pdev)
 #ifdef CONFIG_RK_CONSOLE_THREAD
 #define FIFO_SIZE SZ_64K
 #define TTY_FIFO_SIZE SZ_64K
-static DEFINE_KFIFO(fifo, unsigned char, FIFO_SIZE);
-static DEFINE_KFIFO(tty_fifo, unsigned char, TTY_FIFO_SIZE);
+static struct kfifo fifo;
+static struct kfifo tty_fifo;
 static bool console_thread_stop; /* write on console_write */
 static bool console_thread_running; /* write on console_thread */
 static unsigned int console_dropped_messages;
@@ -242,6 +243,28 @@ static int write_room(struct platform_device *pdev)
 {
 	return (TTY_FIFO_SIZE - kfifo_len(&tty_fifo));
 }
+
+#define console_poll(cond, count, us) \
+do { \
+	if (!IS_ENABLED(CONFIG_HIGH_RES_TIMERS) && CONFIG_HZ < 1000 && us < 1000) { \
+		if (!(cond)) { \
+			ktime_t timeout = ktime_add_us(ktime_get(), us * count); \
+			int oldnice = task_nice(current); \
+			if (!(cond)) { \
+				set_user_nice(current, MAX_NICE); \
+				while (!(cond)) { \
+					if (ktime_compare(ktime_get(), timeout) > 0) \
+						break; \
+					schedule(); \
+				} \
+				set_user_nice(current, oldnice); \
+			} \
+		} \
+	} else { \
+		while (!(cond) && count--) \
+			usleep_range(us, us + us / 20); \
+	} \
+} while (0)
 
 static void console_putc(struct platform_device *pdev, unsigned int c)
 {
@@ -254,9 +277,7 @@ static void console_putc(struct platform_device *pdev, unsigned int c)
 	if (t->baudrate == 115200)
 		us = 5160;	/* the time to send 60 byte for baudrate 115200 */
 
-	while (!(rk_fiq_read(t, UART_USR) & UART_USR_TX_FIFO_NOT_FULL) &&
-	       count--)
-		usleep_range(us, us + us / 20);
+	console_poll(rk_fiq_read(t, UART_USR) & UART_USR_TX_FIFO_NOT_FULL, count, us);
 
 	rk_fiq_write(t, c, UART_TX);
 }
@@ -913,7 +934,7 @@ static void rk_serial_debug_init(void __iomem *base, phys_addr_t phy_base,
 		res[0].start = irq;
 		res[0].end = irq;
 #if defined(CONFIG_FIQ_GLUE)
-		if (signal_irq > 0)
+		if (irq_mode != 1 && signal_irq > 0)
 			res[0].name = "fiq";
 		else
 			res[0].name = "uart_irq";
@@ -1021,7 +1042,7 @@ static int __init rk_fiqdbg_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	unsigned int id, ok = 0;
 	int irq, signal_irq = -1, wake_irq = -1;
-	unsigned int baudrate = 0, irq_mode = 0;
+	unsigned int baudrate = 0;
 	phys_addr_t phy_base = 0;
 	int serial_id;
 	struct clk *clk;
@@ -1090,7 +1111,17 @@ static int __init rk_fiqdbg_probe(struct platform_device *pdev)
 		pr_err("fiq-debugger get clock fail\n");
 		return -EINVAL;
 	}
+#ifdef CONFIG_RK_CONSOLE_THREAD
+	if (kfifo_alloc(&fifo, FIFO_SIZE, GFP_KERNEL)) {
+		pr_err("fiq-debugger alloc fifo fail\n");
+		return -ENOMEM;
+	}
 
+	if (kfifo_alloc(&tty_fifo, TTY_FIFO_SIZE, GFP_KERNEL)) {
+		pr_err("fiq-debugger alloc tty_fifo fail\n");
+		return -ENOMEM;
+	}
+#endif
 	clk_prepare_enable(clk);
 	clk_prepare_enable(pclk);
 

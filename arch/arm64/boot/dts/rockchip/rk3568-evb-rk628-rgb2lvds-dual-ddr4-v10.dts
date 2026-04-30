@@ -48,6 +48,10 @@
 	status = "disabled";
 };
 
+&hynitron {
+	status = "disabled";
+};
+
 &i2c2_rk628 {
 		panel-backlight = <&backlight>;
 		panel-power-supply = <&vcc3v3_lcd0_n>;
@@ -108,6 +112,8 @@
 
 &route_rgb {
 	status = "okay";
+
+	bridge = <&i2c2_rk628>;
 };
 
 &rgb_in_vp2 {

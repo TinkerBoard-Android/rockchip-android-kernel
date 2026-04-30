@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2020 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2020 Rockchip Electronics Co., Ltd.
  *
  * Author: Zorro Liu <zorro.liu@rock-chips.com>
  */
@@ -62,7 +62,28 @@
 #define EBC_SET_FB_BLANK				(0x7013)
 #define EBC_SET_FB_UNBLANK			(0x7014)
 #define EBC_ENABLE_REPAIR			(0x7015)
-#define EBC_DISABLE_REPAIR			(0x7016)
+#define EBC_ENABLE_HIGH_FPS			(0x7016)
+#define EBC_GET_NORMAL_REPAIR		(0x7017)
+#define EBC_SET_FULL_REFRESH_WIDTH	(0x7018)
+#define EBC_SET_FULL_REFRESH_TYPE	(0x7019)
+#define EBC_SET_FORCE_TEMPERATURE	(0x701a)
+#define EBC_ENABLE_WAVEFORM_FIX		(0x701b)
+#define EBC_SET_REGAL_TYPE		(0x701c)
+#define EBC_FORCE_FULL_USE_REGAL	(0x701d)
+#define EBC_GET_PREV_BUFFER			(0x701e)
+#define EBC_GET_SUPPORT_REGAL			(0x701f)
+#define EBC_ENABLE_NORMAL_REPAIR		(0x7020)
+#define EBC_BALANCE_CTL			(0x7021)
+
+enum full_refresh_type {
+	NORMAL_FULL_REFRESH,
+	CIRCULAR_OUTWARD_REFRESH,
+	DIAMOND_OUTWARD_REFRESH,
+	RECTANGLE_OUTWARD_REFRESH,
+	CROSS_OUTWARD_REFRESH,
+	SPIRAL_OUTWARD_REFRESH,
+	MAX_FULL_REFRESH_TYPE,
+};
 
 /*
  * IMPORTANT: Those values is corresponding to android hardware program,
@@ -111,9 +132,19 @@ struct ebc_buf_info {
 	int win_y2;
 	int width_mm;
 	int height_mm;
-	int dropable;	// 1: buf can not be drop by ebc, 0: buf can drop by ebc 2: regal buf, can not be drop by ebc
+	int undroppable;	//0: can be drop by userspace, 1: can't be drop by userspace
 	char tid_name[16];
 	int dma_buf_fd;
 };
 
+enum ebc_debug_level {
+	DEBUG_LEVEL_0,/*no debug info*/
+	DEBUG_LEVEL_1,/*only print dev_dbg info*/
+	DEBUG_LEVEL_2,/*print dev_dbg and dev_vdbg info*/
+	DEBUG_LEVEL_NUM
+};
+
+int ebc_get_init_log_level(void);
+int ebc_overlay_enable_control(void);
+int ebc_overlay_enable_timeout_ms(void);
 #endif

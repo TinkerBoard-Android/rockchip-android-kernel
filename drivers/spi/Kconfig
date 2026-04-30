@@ -773,14 +773,24 @@ config SPI_ROCKCHIP_MISCDEV
 	  resource by calling mmap.
 
 config SPI_ROCKCHIP_FLEXBUS_FSPI
+	tristate "Rockchip Flexbus controller under SPI_MEM transmission protocol"
+	depends on ARCH_ROCKCHIP || COMPILE_TEST
+	depends on HAS_IOMEM && HAS_DMA
+	select MFD_ROCKCHIP_FLEXBUS
+	help
+	  This enables support for Rockchip Flexbus controller under SPI_MEM
+	  transmission protocol. This is a specialized controller used to access
+	  SPI flash on some Rockchip SOCs.
+
+config SPI_ROCKCHIP_FLEXBUS_SPI
 	tristate "Rockchip Flexbus controller under SPI transmission protocol"
 	depends on ARCH_ROCKCHIP || COMPILE_TEST
 	depends on HAS_IOMEM && HAS_DMA
 	select MFD_ROCKCHIP_FLEXBUS
 	help
 	  This enables support for Rockchip Flexbus controller under SPI
-	  transmission protocol. This is a specialized controller used to access
-	  SPI flash on some Rockchip SOCs.
+	  transmission protocol. This is a specialized controller used to transfer
+	  data on some Rockchip SOCs.
 
 config SPI_ROCKCHIP_SFC
 	tristate "Rockchip Serial Flash Controller (SFC)"
@@ -805,6 +815,16 @@ config SPI_ROCKCHIP_SLAVE
 	  If you say yes to this option, support will be included for Rockchip
 	  SPI Slave controller.
 	  Rockchip SPI Slave controller support DMA transport and IRQ mode.
+
+config SPI_ROCKCHIP_SLAVE_MISCDEV
+	bool "Rockchip SPI controller Slave misc devices"
+	depends on SPI_ROCKCHIP_SLAVE
+	help
+	  This selects a misc driver for Rockchip SPI Slave controller.
+
+	  If you say yes to this option, It will register rkspi-slave-devN misc device
+	  for each spi controller slave and support to get the controller register
+	  resource by calling mmap.
 
 config SPI_RB4XX
 	tristate "Mikrotik RB4XX SPI master"

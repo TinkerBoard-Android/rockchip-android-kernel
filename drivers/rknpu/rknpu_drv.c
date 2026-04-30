@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (C) Rockchip Electronics Co.Ltd
+ * Copyright (C) Rockchip Electronics Co., Ltd.
  * Author: Felix Zeng <felix.zeng@rock-chips.com>
  */
 
@@ -285,6 +285,27 @@ static const struct rknpu_config rk3576_rknpu_config = {
 	.cache_sgt_init = rk3576_cache_sgt_init,
 };
 
+static const struct rknpu_config rv1126b_rknpu_config = {
+	.bw_priority_addr = 0x0,
+	.bw_priority_length = 0x0,
+	.dma_mask = DMA_BIT_MASK(40),
+	.pc_data_amount_scale = 2,
+	.pc_task_number_bits = 16,
+	.pc_task_number_mask = 0xffff,
+	.pc_task_status_offset = 0x48,
+	.pc_dma_ctrl = 1,
+	.irqs = rknpu_irqs,
+	.num_irqs = ARRAY_SIZE(rknpu_irqs),
+	.nbuf_phyaddr = 0x3ff30000,
+	.nbuf_size = 512 * 1024,
+	.max_submit_number = (1 << 16) - 1,
+	.core_mask = 0x1,
+	.amount_top = &rknpu_top_amount,
+	.amount_core = NULL,
+	.state_init = NULL,
+	.cache_sgt_init = NULL,
+};
+
 /* driver probe and init */
 static const struct of_device_id rknpu_of_match[] = {
 	{
@@ -310,6 +331,10 @@ static const struct of_device_id rknpu_of_match[] = {
 	{
 		.compatible = "rockchip,rk3576-rknpu",
 		.data = &rk3576_rknpu_config,
+	},
+	{
+		.compatible = "rockchip,rv1126b-rknpu",
+		.data = &rv1126b_rknpu_config,
 	},
 	{},
 };
@@ -485,8 +510,11 @@ static int rknpu_action(struct rknpu_device *rknpu_dev,
 		ret = 0;
 		break;
 	case RKNPU_SET_IOMMU_DOMAIN_ID: {
-		ret = rknpu_iommu_switch_domain(rknpu_dev,
-						*(int32_t *)&args->value);
+		ret = rknpu_iommu_domain_get_and_switch(
+			rknpu_dev, *(int32_t *)&args->value);
+		if (ret)
+			break;
+		rknpu_iommu_domain_put(rknpu_dev);
 		break;
 	}
 	default:
@@ -538,8 +566,16 @@ static int rknpu_release(struct inode *inode, struct file *file)
 			"Fd close free rknpu_obj: %#llx, rknpu_obj->dma_addr: %#llx\n",
 			(__u64)(uintptr_t)entry, (__u64)entry->dma_addr);
 
-		vunmap(entry->kv_addr);
-		entry->kv_addr = NULL;
+		if (entry->kv_addr) {
+			struct iosys_map map =
+				IOSYS_MAP_INIT_VADDR(entry->kv_addr);
+			dma_buf_vunmap(entry->dmabuf, &map);
+			entry->kv_addr = NULL;
+		}
+
+		dma_buf_unmap_attachment(entry->attachment, entry->sgt,
+					 DMA_BIDIRECTIONAL);
+		dma_buf_detach(entry->dmabuf, entry->attachment);
 
 		if (!entry->owner)
 			dma_buf_put(entry->dmabuf);
@@ -1415,6 +1451,7 @@ static int rknpu_probe(struct platform_device *pdev)
 	rknpu_dev->heap = rk_dma_heap_find("rk-dma-heap-cma");
 	if (!rknpu_dev->heap) {
 		LOG_DEV_ERROR(dev, "failed to find cma heap\n");
+		misc_deregister(&rknpu_dev->miscdev);
 		return -ENOMEM;
 	}
 	rk_dma_heap_set_dev(dev);
@@ -1497,6 +1534,7 @@ static int rknpu_probe(struct platform_device *pdev)
 	rknpu_power_off(rknpu_dev);
 	atomic_set(&rknpu_dev->power_refcount, 0);
 	atomic_set(&rknpu_dev->cmdline_power_refcount, 0);
+	atomic_set(&rknpu_dev->iommu_domain_refcount, 0);
 
 	rknpu_debugger_init(rknpu_dev);
 	rknpu_init_timer(rknpu_dev);

@@ -1,26 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (C) 2023 Rockchip Electronics Co., Ltd */
+/* Copyright (C) 2023 Rockchip Electronics Co., Ltd. */
 
-#include <linux/clk.h>
-#include <linux/delay.h>
-#include <linux/interrupt.h>
-#include <linux/io.h>
-#include <linux/iommu.h>
-#include <linux/module.h>
-#include <linux/of.h>
-#include <linux/of_graph.h>
-#include <linux/of_platform.h>
-#include <linux/of_reserved_mem.h>
-#include <linux/pinctrl/consumer.h>
-#include <linux/pm_runtime.h>
-#include <linux/reset.h>
-#include <media/videobuf2-cma-sg.h>
-#include <media/videobuf2-dma-sg.h>
-#include <soc/rockchip/rockchip_iommu.h>
-
+#include "vpss.h"
 #include "common.h"
+#include "stream.h"
 #include "dev.h"
+#include "vpss_offline.h"
 #include "hw.h"
+#include "procfs.h"
 #include "regs.h"
 
 struct irqs_data {
@@ -519,7 +506,8 @@ void rkvpss_soft_reset(struct rkvpss_hw_dev *hw)
 		rockchip_iommu_enable(hw->dev);
 	}
 
-	rkvpss_hw_write(hw, RKVPSS_VPSS_CTRL, RKVPSS_ACK_FRM_PRO_DIS);
+	rkvpss_hw_set_bits(hw, RKVPSS_VPSS_CTRL, RKVPSS_ACK_FRM_PRO_DIS,
+			   RKVPSS_ACK_FRM_PRO_DIS);
 	rkvpss_hw_write(hw, RKVPSS_VPSS_IRQ_CFG, 0x3fff);
 	rkvpss_hw_write(hw, RKVPSS_MI_IMSC, 0xd0000000);
 	rkvpss_hw_set_bits(hw, RKVPSS_VPSS_ONLINE, RKVPSS_ONLINE_MODE_MASK,
@@ -667,6 +655,10 @@ static irqreturn_t mi_irq_hdl(int irq, void *ctx)
 	if (mis_val) {
 		if (mis_val & RKVPSS_MI_BUS_ERR)
 			dev_err(dev, "axi bus error\n");
+		if (is_vpss_v20(hw_dev) &&
+		    mis_val & RKVPSS2X_MI_RD_FBCD_ERR)
+			dev_err(dev, "rd_fbcd_err\n");
+
 		rkvpss_hw_write(hw_dev, RKVPSS_MI_ICR, mis_val);
 		if (vpss)
 			rkvpss_mi_isr(vpss, mis_val);
@@ -693,13 +685,156 @@ static const struct vpss_match_data rk3576_vpss_match_data = {
 	.vpss_ver = VPSS_V10,
 };
 
+static const struct vpss_match_data rv1126b_vpss_match_data = {
+	.irqs = vpss_irqs,
+	.num_irqs = ARRAY_SIZE(vpss_irqs),
+	.clks = vpss_clks,
+	.clks_num = ARRAY_SIZE(vpss_clks),
+	.vpss_ver = VPSS_V20,
+};
+
 static const struct of_device_id rkvpss_hw_of_match[] = {
+#ifdef CONFIG_VIDEO_ROCKCHIP_VPSS_V10
 	{
 		.compatible = "rockchip,rk3576-rkvpss",
 		.data = &rk3576_vpss_match_data,
 	},
+#endif
+#ifdef CONFIG_VIDEO_ROCKCHIP_VPSS_V20
+	{
+		.compatible = "rockchip,rv1126b-rkvpss",
+		.data = &rv1126b_vpss_match_data,
+	},
+#endif
 	{},
 };
+
+void rkvpss_hw_reg_save(struct rkvpss_hw_dev *dev)
+{
+	void *buf = dev->sw_reg;
+
+	dev_info(dev->dev, "%s\n", __func__);
+	memcpy_fromio(buf, dev->base_addr, RKVPSS_SW_REG_SIZE);
+}
+
+void rkvpss_hw_reg_restore(struct rkvpss_hw_dev *dev)
+{
+	void __iomem *base = dev->base_addr;
+	void *reg_buf = dev->sw_reg;
+	u32 val, *reg, i, range;
+
+	dev_info(dev->dev, "%s\n", __func__);
+
+	/* cmsc */
+	for (i = RKVPSS_CMSC_BASE; i <= RKVPSS_CMSC_WIN7_L3_SLP; i += 4) {
+		if (i == RKVPSS_CMSC_UPDATE)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_CMSC_GEN_UPD | RKVPSS_CMSC_UPDATE;
+	writel(val, base + RKVPSS_CMSC_UPDATE);
+
+	/* crop1 */
+	range = is_vpss_v10(dev) ? RKVPSS_CROP1_3_V_SIZE :
+				   RKVPSS2X_CROP1_5_SIZE;
+	for (i = RKVPSS_CROP1_CTRL; i <= range; i += 4) {
+		if (i == RKVPSS_CROP1_UPDATE)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_CROP_GEN_UPD | RKVPSS_CROP_FORCE_UPD;
+	writel(val, base + RKVPSS_CROP1_UPDATE);
+	writel(val, base + RKVPSS_CROP1_UPDATE);
+
+	/* scale */
+	for (i = RKVPSS_ZME_BASE; i <= RKVPSS_ZME_UV_YSCL_FACTOR; i += 4) {
+		if (i == RKVPSS_ZME_UPDATE)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_ZME_GEN_UPD | RKVPSS_ZME_FORCE_UPD;
+	writel(val, base + RKVPSS_ZME_UPDATE);
+
+	for (i = RKVPSS_SCALE1_BASE; i <= RKVPSS_SCALE1_IN_CROP_OFFSET; i += 4) {
+		if (i == RKVPSS_SCALE1_UPDATE)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_SCL_GEN_UPD | RKVPSS_SCL_FORCE_UPD;
+	writel(val, base + RKVPSS_SCALE1_UPDATE);
+
+	for (i = RKVPSS_SCALE2_BASE; i <= RKVPSS_SCALE2_IN_CROP_OFFSET; i += 4) {
+		if (i == RKVPSS_SCALE2_UPDATE)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_SCL_GEN_UPD | RKVPSS_SCL_FORCE_UPD;
+	writel(val, base + RKVPSS_SCALE2_UPDATE);
+
+	for (i = RKVPSS_SCALE3_BASE; i <= RKVPSS_SCALE3_IN_CROP_OFFSET; i += 4) {
+		if (i == RKVPSS_SCALE3_UPDATE)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_SCL_GEN_UPD | RKVPSS_SCL_FORCE_UPD;
+	writel(val, base + RKVPSS_SCALE3_UPDATE);
+
+	if (is_vpss_v20(dev)) {
+		for (i = RKVPSS2X_SCALE4_BASE; i <= RKVPSS2X_SCALE4_IN_CROP_OFFSET; i += 4) {
+			if (i == RKVPSS2X_SCALE4_UPDATE)
+				continue;
+			reg = reg_buf + i;
+			writel(*reg, base + i);
+		}
+		val = RKVPSS_SCL_GEN_UPD | RKVPSS_SCL_FORCE_UPD;
+		writel(val, base + RKVPSS2X_SCALE4_UPDATE);
+
+		for (i = RKVPSS2X_SCALE5_BASE; i <= RKVPSS2X_SCALE5_IN_CROP_OFFSET; i += 4) {
+			if (i == RKVPSS2X_SCALE4_UPDATE)
+				continue;
+			reg = reg_buf + i;
+			writel(*reg, base + i);
+		}
+		val = RKVPSS_SCL_GEN_UPD | RKVPSS_SCL_FORCE_UPD;
+		writel(val, base + RKVPSS2X_SCALE5_UPDATE);
+	}
+
+	/* mi */
+	range = is_vpss_v10(dev) ? RKVPSS_MI_CHN3_WR_LINE_CNT :
+				   RKVPSS2X_MI_CHN5_WR_LINE_CNT;
+	for (i = RKVPSS_MI_BASE; i <= range; i += 4) {
+		if (i >= RKVPSS_MI_RD_CTRL && i <= RKVPSS_MI_RD_Y_HEIGHT_SHD)
+			continue;
+		if (i == RKVPSS_MI_WR_INIT)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_MI_FORCE_UPD;
+	writel(val, base + RKVPSS_MI_WR_INIT);
+	writel(val, base + RKVPSS_MI_WR_INIT);
+
+	/* vpss ctrl */
+	for (i = RKVPSS_VPSS_BASE; i <= RKVPSS_VPSS_Y2R_OFF2; i += 4) {
+		if (i == RKVPSS_VPSS_UPDATE || i == RKVPSS_VPSS_RESET)
+			continue;
+		reg = reg_buf + i;
+		writel(*reg, base + i);
+	}
+	val = RKVPSS_CFG_FORCE_UPD | RKVPSS_CFG_GEN_UPD | RKVPSS_MIR_GEN_UPD |
+	      RKVPSS_ONLINE2_CHN_FORCE_UPD;
+	if (is_vpss_v20(dev))
+		val |= RKVPSS_MIR_FORCE_UPD;
+	if (!dev->is_ofl_cmsc)
+		val |= RKVPSS_MIR_FORCE_UPD;
+	writel(val, base + RKVPSS_VPSS_UPDATE);
+}
 
 static int rkvpss_hw_probe(struct platform_device *pdev)
 {
@@ -719,7 +854,9 @@ static int rkvpss_hw_probe(struct platform_device *pdev)
 	hw_dev = devm_kzalloc(dev, sizeof(*hw_dev), GFP_KERNEL);
 	if (!hw_dev)
 		return -ENOMEM;
-
+	hw_dev->sw_reg = devm_kzalloc(dev, RKVPSS_SW_REG_SIZE, GFP_KERNEL);
+	if (!hw_dev->sw_reg)
+		return -ENOMEM;
 	dev_set_drvdata(dev, hw_dev);
 	hw_dev->dev = dev;
 	match_data = match->data;
@@ -748,8 +885,8 @@ static int rkvpss_hw_probe(struct platform_device *pdev)
 		irq = platform_get_irq_byname(pdev, match_data->irqs[i].name);
 		if (irq < 0) {
 			dev_err(dev, "no irq %s in dts\n", match_data->irqs[i].name);
-				ret = irq;
-				goto err;
+			ret = irq;
+			goto err;
 		}
 		ret = devm_request_irq(dev, irq,
 				       match_data->irqs[i].irq_hdl,
@@ -790,13 +927,15 @@ static int rkvpss_hw_probe(struct platform_device *pdev)
 	spin_lock_init(&hw_dev->reg_lock);
 	atomic_set(&hw_dev->refcnt, 0);
 	INIT_LIST_HEAD(&hw_dev->list);
-	for (i = 0; i < RKVPSS_OUTPUT_MAX; i++)
+	for (i = 0; i < vpss_outchn_max(hw_dev->vpss_ver); i++)
 		hw_dev->is_ofl_ch[i] = false;
 	hw_dev->is_ofl_cmsc = false;
 	hw_dev->is_single = true;
 	hw_dev->is_dma_contig = true;
 	hw_dev->is_shutdown = false;
 	hw_dev->is_mmu = is_iommu_enable(dev);
+	hw_dev->is_suspend = false;
+	hw_dev->is_first = false;
 	ret = of_reserved_mem_device_init(dev);
 	if (ret) {
 		is_mem_reserved = false;
@@ -810,7 +949,7 @@ static int rkvpss_hw_probe(struct platform_device *pdev)
 	rkvpss_register_offline(hw_dev);
 
 	pm_runtime_enable(&pdev->dev);
-
+	hw_dev->is_probe_end = true;
 	return 0;
 err:
 	return ret;
@@ -838,40 +977,79 @@ static void rkvpss_hw_shutdown(struct platform_device *pdev)
 	}
 }
 
-static int __maybe_unused rkvpss_runtime_suspend(struct device *dev)
+static int __maybe_unused rkvpss_hw_runtime_suspend(struct device *dev)
 {
 	struct rkvpss_hw_dev *hw_dev = dev_get_drvdata(dev);
+	u32 ret;
 
-	rkvpss_hw_write(hw_dev, RKVPSS_MI_IMSC, 0);
-	rkvpss_hw_write(hw_dev, RKVPSS_VPSS_IMSC, 0);
+	if (rkvpss_debug >= 4)
+		dev_info(dev, "%s enter\n", __func__);
+
+	if (dev->power.runtime_status) {
+		rkvpss_hw_write(hw_dev, RKVPSS_MI_IMSC, 0);
+		rkvpss_hw_write(hw_dev, RKVPSS_VPSS_IMSC, 0);
+		hw_dev->ofl_dev.mode_sel_en = true;
+	} else {
+		rkvpss_hw_reg_save(hw_dev);
+		hw_dev->is_suspend = true;
+		if (hw_dev->ofl_dev.pm_need_wait) {
+			ret = wait_for_completion_timeout(&hw_dev->ofl_dev.pm_cmpl,
+							  msecs_to_jiffies(200));
+			if (!ret)
+				dev_info(dev, "%s pm wait offline timeout\n", __func__);
+		}
+	}
+
 	disable_sys_clk(hw_dev);
-	hw_dev->ofl_dev.mode_sel_en = true;
+
+	if (rkvpss_debug >= 4)
+		dev_info(dev, "%s exit\n", __func__);
+
 	return 0;
 }
 
-static int __maybe_unused rkvpss_runtime_resume(struct device *dev)
+static int __maybe_unused rkvpss_hw_runtime_resume(struct device *dev)
 {
 	struct rkvpss_hw_dev *hw_dev = dev_get_drvdata(dev);
 	void __iomem *base = hw_dev->base_addr;
 	int i;
 
+	if (rkvpss_debug >= 4)
+		dev_info(dev, "%s enter\n", __func__);
+
 	enable_sys_clk(hw_dev);
 	rkvpss_soft_reset(hw_dev);
 
-	for (i = 0; i < hw_dev->dev_num; i++) {
-		void *buf = hw_dev->vpss[i]->sw_base_addr;
+	if (dev->power.runtime_status) {
+		for (i = 0; i < hw_dev->dev_num; i++) {
+			struct rkvpss_device *vpss = hw_dev->vpss[i];
 
-		memset(buf, 0, RKVPSS_SW_REG_SIZE_MAX);
-		memcpy_fromio(buf, base, RKVPSS_SW_REG_SIZE);
+			if (!vpss || !vpss->is_probe_end)
+				continue;
+			if (vpss->sw_base_addr) {
+				void *buf = vpss->sw_base_addr;
+
+				memset(buf, 0, RKVPSS_SW_REG_SIZE_MAX);
+				memcpy_fromio(buf, base, RKVPSS_SW_REG_SIZE);
+			}
+		}
+		hw_dev->is_first = true;
+	} else {
+		rkvpss_hw_reg_restore(hw_dev);
+		hw_dev->is_suspend = false;
 	}
+
+	if (rkvpss_debug >= 4)
+		dev_info(dev, "%s exit\n", __func__);
+
 	return 0;
 }
 
 static const struct dev_pm_ops rkvpss_hw_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
-	SET_RUNTIME_PM_OPS(rkvpss_runtime_suspend,
-			   rkvpss_runtime_resume, NULL)
+	SET_RUNTIME_PM_OPS(rkvpss_hw_runtime_suspend,
+			   rkvpss_hw_runtime_resume, NULL)
 };
 
 static struct platform_driver rkvpss_hw_drv = {

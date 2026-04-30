@@ -15,15 +15,15 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_probe_helper.h>
-#include <drm/drm_self_refresh_helper.h>
 
 #include <drm/drm_writeback.h>
 #ifdef CONFIG_DRM_ANALOGIX_DP
 #include <drm/bridge/analogix_dp.h>
 #endif
+#include <dt-bindings/display/rockchip_vop.h>
 
-#include <linux/debugfs.h>
 #include <linux/fixp-arith.h>
+#include <linux/jiffies.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -72,7 +72,7 @@
 #define REG_SET_MASK(x, name, off, reg, mask, v, relaxed) \
 		_REG_SET(x, name, off, reg, reg.mask & mask, v, relaxed)
 
-#define REG_GET(vop2, reg) ((vop2_readl(vop2, reg.offset) >> reg.shift) & reg.mask)
+#define REG_GET(reg_base, reg) ((readl(reg_base + reg.offset) >> reg.shift) & reg.mask)
 
 #define VOP_CLUSTER_SET(x, win, name, v) \
 	do { \
@@ -90,7 +90,10 @@
 		REG_SET(x, name, win->offset, VOP_WIN_NAME(win, name), v, true)
 
 #define VOP_SCL_SET(x, win, name, v) \
-		REG_SET(x, name, win->offset, win->regs->scl->name, v, true)
+	do { \
+		if (win->regs->scl) \
+			REG_SET(x, name, win->offset, win->regs->scl->name, v, true); \
+	} while (0)
 
 #define VOP_CTRL_SET(x, name, v) \
 		REG_SET(x, name, 0, (x)->data->ctrl->name, v, false)
@@ -244,20 +247,6 @@ enum vop2_pending {
 	VOP_PENDING_FB_UNREF,
 };
 
-enum vop2_layer_phy_id {
-	ROCKCHIP_VOP2_CLUSTER0 = 0,
-	ROCKCHIP_VOP2_CLUSTER1,
-	ROCKCHIP_VOP2_ESMART0,
-	ROCKCHIP_VOP2_ESMART1,
-	ROCKCHIP_VOP2_SMART0,
-	ROCKCHIP_VOP2_SMART1,
-	ROCKCHIP_VOP2_CLUSTER2,
-	ROCKCHIP_VOP2_CLUSTER3,
-	ROCKCHIP_VOP2_ESMART2,
-	ROCKCHIP_VOP2_ESMART3,
-	ROCKCHIP_VOP2_PHY_ID_INVALID = -1,
-};
-
 struct pixel_shift_data {
 	u64 last_crtc_update_count;
 	u64 crtc_update_count;
@@ -378,11 +367,13 @@ struct vop2_plane_state {
 	int eotf;
 	int global_alpha;
 	int blend_mode;
+	uint32_t background;
+	uint32_t alpha_map;
 	uint64_t color_key;
 	unsigned long offset;
 	int pdaf_data_type;
+	u8 dovi_input_type;
 	bool async_commit;
-	struct vop_dump_list *planlist;
 
 	struct drm_property_blob *dci_data;
 };
@@ -469,6 +460,7 @@ struct vop2_win {
 	uint8_t axi_uv_id;
 	uint8_t scale_engine_num;
 	uint8_t possible_vp_mask;
+	uint8_t reg_done_bit;
 	enum drm_plane_type type;
 	unsigned int max_upscale_factor;
 	unsigned int max_downscale_factor;
@@ -498,6 +490,7 @@ struct vop2_win {
 	struct drm_property *color_key_prop;
 	struct drm_property *scale_prop;
 	struct drm_property *name_prop;
+	struct drm_property *alpha_map_prop;
 	/**
 	 * @dci_data_prop: dci data interaction with userspace
 	 */
@@ -551,6 +544,12 @@ struct vop2_wb {
 
 };
 
+struct vop2_dovi_core {
+	uint8_t id;
+	struct vop2 *vop2;
+	const struct vop2_dovi_regs *regs;
+};
+
 struct vop2_dsc {
 	uint8_t id;
 	uint8_t max_slice_num;
@@ -587,7 +586,10 @@ struct vop2_video_port {
 	struct vop2 *vop2;
 	struct reset_control *dclk_rst;
 	struct clk *dclk;
+	struct clk *dclk_switch;
 	struct clk *dclk_parent;
+	struct dentry *debugfs;
+	struct drm_info_list *debugfs_files;
 	uint8_t id;
 	bool layer_sel_update;
 	bool xmirror_en;
@@ -637,6 +639,12 @@ struct vop2_video_port {
 	bool has_dci_enabled_win;
 
 	/**
+	 * @dclk_switch_enabled: a new refresh rate is config by userspace and the
+	 * vrr type is switch dclk.
+	 */
+	bool dclk_switch_enabled;
+
+	/**
 	 * @bg_ovl_dly: The timing delay from background layer
 	 * to overlay module.
 	 */
@@ -646,6 +654,19 @@ struct vop2_video_port {
 	 * @hdr_en: Set when has a hdr video input.
 	 */
 	int hdr_en;
+
+	/**
+	 * @dovi_hdr_mode: Set when use dovi.
+	 */
+	bool dovi_hdr_mode;
+	/**
+	 * @dovi_hdr_en: Set when dovi enabled.
+	 */
+	bool dovi_hdr_en;
+	/**
+	 * @dovi_hdr_in: Set when dovi input.
+	 */
+	bool dovi_hdr_in;
 
 	/**
 	 * -----------------
@@ -735,6 +756,11 @@ struct vop2_video_port {
 	struct rockchip_gem_object *hdr_lut_gem_obj;
 
 	/**
+	 * @dovi_lut_gem_obj: gem obj to store dovi lut
+	 */
+	struct rockchip_gem_object *dovi_lut_gem_obj;
+
+	/**
 	 * @cubic_lut: cubic look up table
 	 */
 	struct drm_color_lut *cubic_lut;
@@ -759,6 +785,11 @@ struct vop2_video_port {
 	 * @plane_mask_prop: plane mask interaction with userspace
 	 */
 	struct drm_property *plane_mask_prop;
+	/**
+	 * @reserved_plane_mask_prop: reserved plane mask interaction with userspace
+	 */
+	struct drm_property *reserved_plane_mask_prop;
+
 	/**
 	 * @feature_prop: crtc feature interaction with userspace
 	 */
@@ -811,7 +842,13 @@ struct vop2_video_port {
 	 * @primary_plane_phy_id: vp primary plane phy id, the primary plane
 	 * will be used to show uboot logo and kernel logo
 	 */
-	enum vop2_layer_phy_id primary_plane_phy_id;
+	int primary_plane_phy_id;
+
+	/**
+	 * @reserved_plane_phy_id: reserved plane is used by third party OS,
+	 * reserved plane is always on the top of overlay.
+	 */
+	int reserved_plane_phy_id;
 
 	struct post_acm acm_info;
 	struct post_csc csc_info;
@@ -832,6 +869,11 @@ struct vop2_video_port {
 	bool has_extra_layer;
 
 	/**
+	 * @has_scale_down_layer: use layer for scale down
+	 */
+	bool has_scale_down_layer;
+
+	/**
 	 * @crc_frame_num: calc crc frame num
 	 */
 	u32 crc_frame_num;
@@ -840,6 +882,16 @@ struct vop2_video_port {
 	 * @irq: independent irq for each vp
 	 */
 	int irq;
+	/**
+	 * @sharp_disabled: Sharp is mutually exclusive with post-scaler and split,
+	 * we configure whether sharp is disabled in dts
+	 */
+	bool sharp_disabled;
+
+	/**
+	 * @win_cfg_done_bits: control reg done bit for each win
+	 */
+	u32 win_cfg_done_bits;
 };
 
 struct vop2_extend_pll {
@@ -849,18 +901,34 @@ struct vop2_extend_pll {
 	u32 vp_mask;
 };
 
+struct vop2_resource {
+	struct resource *res;
+	void __iomem *regs;
+};
+
+struct vop2_shared_mode_res {
+	uint32_t shared_mode;
+	uint32_t vp_mask;
+	uint32_t plane_mask;
+	uint32_t axi_id;
+};
+
+struct vop2_err_event {
+	u64 count;
+	unsigned long begin;
+};
+
 struct vop2 {
 	u32 version;
 	struct device *dev;
 	struct drm_device *drm_dev;
+	struct vop2_dovi_core dovi_cores[ROCKCHIP_MAX_DOVI_CORE];
 	struct vop2_dsc dscs[ROCKCHIP_MAX_CRTC];
 	struct vop2_video_port vps[ROCKCHIP_MAX_CRTC];
 	struct vop2_wb wb;
-	struct dentry *debugfs;
-	struct drm_info_list *debugfs_files;
 	struct drm_prop_enum_list *plane_name_list;
+	struct vop2_shared_mode_res shared_mode_res;
 	bool is_iommu_enabled;
-	bool is_iommu_needed;
 	bool is_enabled;
 	bool support_multi_area;
 	bool disable_afbc_win;
@@ -891,12 +959,35 @@ struct vop2 {
 	 */
 	bool skip_ref_fb;
 
+	/*
+	 * report iommu fault event to userspace
+	 */
+	bool report_iommu_fault;
+
+	/*
+	 * report post buf empty error event to userspace
+	 */
+	bool report_post_buf_empty;
+
+	/* disable vop writeback */
+	bool disable_wb;
+
+	/*
+	 * The extend phy pll shared mode is only used when extend phy pll
+	 * enabled. When extend phy pll shared mode is true, it mean that
+	 * a hdmi phy pll that is in use can be take over by a subsequently
+	 * connected interface. Otherwise, The hdmi phy pll can be only used
+	 * by the vp that attach this hdmi itself.
+	 */
+	bool extend_phy_pll_shared_mode;
+
 	bool loader_protect;
 
 	bool aclk_rate_reset;
 	unsigned long aclk_current_freq;
 	enum rockchip_drm_vop_aclk_mode aclk_mode;
 	bool merge_irq;
+	bool enable_reserved_plane;
 
 	const struct vop2_data *data;
 	/* Number of win that registered as plane,
@@ -910,11 +1001,14 @@ struct vop2 {
 	 * @active_vp_mask: Bitmask of active video ports;
 	 */
 	uint8_t active_vp_mask;
+	/**
+	 * @active_display_mask: Bitmask of active display;
+	 */
+	uint8_t active_display_mask;
+
 	uint16_t port_mux_cfg;
 
 	uint32_t *regsbak;
-	struct resource *res;
-	void __iomem *regs;
 	struct regmap *grf;
 	struct regmap *sys_grf;
 	struct regmap *vo0_grf;
@@ -925,17 +1019,20 @@ struct vop2 {
 	/* physical map length of vop2 register */
 	uint32_t len;
 
-	void __iomem *lut_regs;
-	void __iomem *acm_regs;
-	void __iomem *sharp_regs;
 	/* one time only one process allowed to config the register */
 	spinlock_t reg_lock;
 	/* lock vop2 irq reg */
 	spinlock_t irq_lock;
 	/* protects crtc enable/disable */
 	struct mutex vop2_lock;
+	struct vop2_resource base_res;
+	struct vop2_resource lut_res;
+	struct vop2_resource acm_res;
+	struct vop2_resource sharp_res;
 
 	int irq;
+
+	int virtual_irq;
 
 	/*
 	 * Some globle resource are shared between all
@@ -945,6 +1042,9 @@ struct vop2 {
 	struct clk *hclk;
 	struct clk *aclk;
 	struct clk *pclk;
+	struct clk *aclk_dovi;
+	struct clk *aclk_div2_src;
+	struct clk *aclk_root;
 	struct reset_control *ahb_rst;
 	struct reset_control *axi_rst;
 	struct csu_clk *csu_aclk;
@@ -967,6 +1067,9 @@ struct vop2 {
 	unsigned long aclk_target_freq;
 	u32 aclk_mode_rate[ROCKCHIP_VOP_ACLK_MAX_MODE];
 #endif
+	bool iommu_fault_in_progress;
+
+	struct vop2_err_event post_buf_empty;
 
 	/* aclk auto cs div */
 	u32 csu_div;
@@ -1019,6 +1122,19 @@ static const struct drm_bus_format_enum_list drm_bus_format_enum_list[] = {
 
 static DRM_ENUM_NAME_FN(drm_get_bus_format_name, drm_bus_format_enum_list)
 
+static inline void rk3588_vop2_dsc_cfg_done(struct drm_crtc *crtc);
+static inline void vop2_cfg_done(struct drm_crtc *crtc);
+static void vop2_wait_for_fs_by_done_bit_status(struct vop2_video_port *vp);
+static int vop2_clk_reset(struct reset_control *rstc);
+static inline bool vop2_cluster_sub_window(struct vop2_win *win);
+static inline bool vop2_multi_area_sub_window(struct vop2_win *win);
+static void vop2_wait_for_scan_timing_max_to_assigned_line(struct vop2_video_port *vp,
+							   u32 current_line,
+							   u32 wait_line);
+static void vop2_wait_for_scan_timing_from_the_assigned_line(struct vop2_video_port *vp,
+							     u32 current_line,
+							     u32 wait_line);
+
 static inline struct vop2_video_port *to_vop2_video_port(struct drm_crtc *crtc)
 {
 	struct rockchip_crtc *rockchip_crtc;
@@ -1064,13 +1180,13 @@ static inline uint32_t vop2_grf_readl(struct regmap *regmap, const struct vop_re
 
 static inline void vop2_writel(struct vop2 *vop2, uint32_t offset, uint32_t v)
 {
-	writel(v, vop2->regs + offset);
+	writel(v, vop2->base_res.regs + offset);
 	vop2->regsbak[offset >> 2] = v;
 }
 
 static inline uint32_t vop2_readl(struct vop2 *vop2, uint32_t offset)
 {
-	return readl(vop2->regs + offset);
+	return readl(vop2->base_res.regs + offset);
 }
 
 static inline uint32_t vop2_read_reg(struct vop2 *vop2, uint32_t base,
@@ -1096,7 +1212,7 @@ static inline void vop2_write_reg_uncached(struct vop2 *vop2, const struct vop_r
 	uint32_t cached_val = vop2->regsbak[offset >> 2];
 
 	v = (cached_val & ~(reg->mask << reg->shift)) | ((v & reg->mask) << reg->shift);
-	writel(v, vop2->regs + offset);
+	writel(v, vop2->base_res.regs + offset);
 }
 
 static inline void vop2_mask_write(struct vop2 *vop2, uint32_t offset,
@@ -1105,7 +1221,7 @@ static inline void vop2_mask_write(struct vop2 *vop2, uint32_t offset,
 {
 	uint32_t cached_val;
 
-	if (!mask || !vop2 || !vop2->regs)
+	if (!mask || !vop2 || !vop2->base_res.regs)
 		return;
 
 	if (write_mask) {
@@ -1121,9 +1237,9 @@ static inline void vop2_mask_write(struct vop2 *vop2, uint32_t offset,
 	}
 
 	if (relaxed)
-		writel_relaxed(v, vop2->regs + offset);
+		writel_relaxed(v, vop2->base_res.regs + offset);
 	else
-		writel(v, vop2->regs + offset);
+		writel(v, vop2->base_res.regs + offset);
 }
 
 static inline u32 vop2_line_to_time(struct drm_display_mode *mode, int line)
@@ -1152,6 +1268,22 @@ static inline bool is_vop3(struct vop2 *vop2)
 		return true;
 }
 
+static inline bool is_used_axi(struct vop2 *vop2, uint32_t axi_id)
+{
+	if (!vop2->shared_mode_res.shared_mode)
+		return true;
+
+	if (vop2->shared_mode_res.axi_id == axi_id)
+		return true;
+	else
+		return false;
+}
+
+static inline bool vop2_is_dovi_mode(struct vop2_video_port *vp)
+{
+	return vp->dovi_hdr_mode;
+}
+
 static bool vop2_soc_is_rk3566(void)
 {
 	return soc_is_rk3566();
@@ -1160,6 +1292,11 @@ static bool vop2_soc_is_rk3566(void)
 static bool vop2_is_mirror_win(struct vop2_win *win)
 {
 	return soc_is_rk3566() && (win->feature & WIN_FEATURE_MIRROR);
+}
+
+static bool vop2_win_can_attach_to_vp(struct vop2_video_port *vp, struct vop2_win *win)
+{
+	return win->possible_vp_mask & BIT(vp->id);
 }
 
 static uint64_t vop2_soc_id_fixup(uint64_t soc_id)
@@ -1197,6 +1334,7 @@ static void vop2_crtc_output_post_enable(struct drm_crtc *crtc, int intf)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 
 	if (intf & VOP_OUTPUT_IF_DP0)
 		VOP_CTRL_SET(vop2, dp0_en, 1);
@@ -1205,7 +1343,24 @@ static void vop2_crtc_output_post_enable(struct drm_crtc *crtc, int intf)
 	else if (intf & VOP_OUTPUT_IF_DP2)
 		VOP_CTRL_SET(vop2, dp2_en, 1);
 
-	dev_info(vop2->dev, "vop enable intf:%x\n", intf);
+	if (output_if_is_dp(intf)) {
+		vop2_cfg_done(crtc);
+		vop2_wait_for_fs_by_done_bit_status(vp);
+	}
+
+	if (!vp->loader_protect)
+		vop2_clk_reset(vp->dclk_rst);
+
+	/*
+	 * DSC has strict constraint with timing output from VOP.
+	 * If vp reset dclk after DSC ready, something will be
+	 * wrong with DSC. To avoid this issue, it need set dsc
+	 * config done after dclk reset.
+	 */
+	if (vcstate->dsc_enable)
+		rk3588_vop2_dsc_cfg_done(crtc);
+
+	drm_info(vop2, "vop enable intf:%x\n", intf);
 }
 
 static void vop2_crtc_output_pre_disable(struct drm_crtc *crtc, int intf)
@@ -1220,7 +1375,12 @@ static void vop2_crtc_output_pre_disable(struct drm_crtc *crtc, int intf)
 	else if (intf & VOP_OUTPUT_IF_DP2)
 		VOP_CTRL_SET(vop2, dp2_en, 0);
 
-	dev_info(vop2->dev, "vop disable intf:%x\n", intf);
+	if (output_if_is_dp(intf)) {
+		vop2_cfg_done(crtc);
+		vop2_wait_for_fs_by_done_bit_status(vp);
+	}
+
+	drm_info(vop2, "vop disable intf:%x\n", intf);
 }
 
 static inline const struct vop2_win_regs *vop2_get_win_regs(struct vop2_win *win,
@@ -1390,7 +1550,7 @@ static int vop2_set_aclk_rate(struct drm_crtc *crtc,
 		if (csu_div != vop2->csu_div) {
 			rockchip_csu_set_div(vop2->csu_aclk, csu_div);
 			rockchip_drm_dbg(vop2->dev, VOP_DEBUG_CLK,
-					 "Set aclk auto cs div from %d to %d, aclk rate:%ld, aclk mode:%d\n",
+					 "Set aclk auto cs div from %d to %d, aclk rate:%ld, aclk mode:%d",
 					 vop2->csu_div, csu_div, clk_get_rate(vop2->aclk),
 					 vop2->aclk_mode);
 		}
@@ -1450,20 +1610,27 @@ static void vop2_load_sdr2hdr_table(struct vop2_video_port *vp, int sdr2hdr_tf)
 	const struct vop2_video_port_regs *regs = vp->regs;
 	uint32_t sdr2hdr_eotf_oetf_yn[65];
 	uint32_t sdr2hdr_oetf_dx_dxpow[64];
-	int i;
+	int i, bt1886_eotf_coe = 1;
 
 	for (i = 0; i < 65; i++) {
+		/*
+		 * rk3568/rk3588 sdr2hdr bt1886 eotf dx << 1 by mistake, so add
+		 * bt1886_eotf_coe to adapt it.
+		 */
+		if (i == 64)
+			bt1886_eotf_coe = 0;
+
 		if (sdr2hdr_tf == SDR2HDR_FOR_BT2020)
 			sdr2hdr_eotf_oetf_yn[i] =
-				table->sdr2hdr_bt1886eotf_yn_for_bt2020[i] +
+				(table->sdr2hdr_bt1886eotf_yn_for_bt2020[i] << bt1886_eotf_coe) +
 				(table->sdr2hdr_st2084oetf_yn_for_bt2020[i] << 18);
 		else if (sdr2hdr_tf == SDR2HDR_FOR_HDR)
 			sdr2hdr_eotf_oetf_yn[i] =
-				table->sdr2hdr_bt1886eotf_yn_for_hdr[i] +
+				(table->sdr2hdr_bt1886eotf_yn_for_hdr[i] << bt1886_eotf_coe) +
 				(table->sdr2hdr_st2084oetf_yn_for_hdr[i] << 18);
 		else if (sdr2hdr_tf == SDR2HDR_FOR_HLG_HDR)
 			sdr2hdr_eotf_oetf_yn[i] =
-				table->sdr2hdr_bt1886eotf_yn_for_hlg_hdr[i] +
+				(table->sdr2hdr_bt1886eotf_yn_for_hlg_hdr[i] << bt1886_eotf_coe) +
 				(table->sdr2hdr_st2084oetf_yn_for_hlg_hdr[i] << 18);
 	}
 
@@ -1495,13 +1662,13 @@ static bool vop2_fs_irq_is_pending(struct vop2_video_port *vp)
 
 static uint32_t vop2_read_vcnt(struct vop2_video_port *vp)
 {
-	uint32_t offset =  RK3568_SYS_STATUS0 + (vp->id << 2);
+	struct vop2 *vop2 = vp->vop2;
 	uint32_t vcnt0, vcnt1;
 	int i = 0;
 
 	for (i = 0; i < 10; i++) {
-		vcnt0 = vop2_readl(vp->vop2, offset) >> 16;
-		vcnt1 = vop2_readl(vp->vop2, offset) >> 16;
+		vcnt0 = VOP_MODULE_GET(vop2, vp, dsp_vcnt);
+		vcnt1 = VOP_MODULE_GET(vop2, vp, dsp_vcnt);
 
 		if ((vcnt1 - vcnt0) <= 1)
 			break;
@@ -1509,7 +1676,7 @@ static uint32_t vop2_read_vcnt(struct vop2_video_port *vp)
 
 	if (i == 10) {
 		DRM_DEV_ERROR(vp->vop2->dev, "read VP%d vcnt error: %d %d\n", vp->id, vcnt0, vcnt1);
-		vcnt1 = vop2_readl(vp->vop2, offset) >> 16;
+		vcnt1 = VOP_MODULE_GET(vop2, vp, dsp_vcnt);
 	}
 
 	return vcnt1;
@@ -1768,7 +1935,7 @@ static inline void rk3568_vop2_cfg_done(struct drm_crtc *crtc)
 	 */
 	val |= vop2_readl(vop2, RK3568_REG_CFG_DONE) & 0x7;
 
-	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_CFG_DONE, "cfg_done: 0x%x\n\n", val);
+	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_CFG_DONE, "cfg_done: 0x%x\n", val);
 
 	vop2_writel(vop2, 0, val);
 
@@ -1795,9 +1962,16 @@ static inline void rk3588_vop2_cfg_done(struct drm_crtc *crtc)
 	if (vcstate->splice_mode)
 		val |= BIT(vp_data->splice_vp_id) | (BIT(vp_data->splice_vp_id) << 16);
 
-	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_CFG_DONE, "cfg_done: 0x%x\n\n", val);
+	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_CFG_DONE, "cfg_done: 0x%x\n", val);
+	if (vp->reserved_plane_phy_id != ROCKCHIP_VOP2_PHY_ID_INVALID) {
+		val = vp->win_cfg_done_bits;
+		VOP_CTRL_SET(vop2, win_cfg_done, val);
+		VOP_CTRL_SET(vop2, wb_cfg_done, 1);
+		VOP_MODULE_SET(vop2, vp, sys_cfg_done, 1);
+	} else {
+		vop2_writel(vop2, 0, val);
+	}
 
-	vop2_writel(vop2, 0, val);
 }
 
 static inline void vop2_wb_cfg_done(struct vop2_video_port *vp)
@@ -1961,16 +2135,25 @@ static void vop2_power_domain_put(struct vop2_power_domain *pd)
 	 *
 	 * So we have a check here
 	 */
-	if (--pd->ref_count == 0 && vop2_power_domain_can_off_by_vsync(pd)) {
-		if (pd->vop2->data->delayed_pd)
-			schedule_delayed_work(&pd->power_off_work, msecs_to_jiffies(2500));
-		else
-			vop2_power_domain_off(pd);
+	if (pd->ref_count) {
+		pd->ref_count--;
+		if (pd->ref_count == 0 && vop2_power_domain_can_off_by_vsync(pd)) {
+			if (pd->vop2->data->delayed_pd)
+				schedule_delayed_work(&pd->power_off_work, msecs_to_jiffies(2500));
+			else
+				vop2_power_domain_off(pd);
+		}
 	}
 
 	spin_unlock(&pd->lock);
 	if (pd->parent)
 		vop2_power_domain_put(pd->parent);
+}
+
+static void vop2_power_domain_put_sync(struct vop2_power_domain *pd)
+{
+	vop2_power_domain_put(pd);
+	vop2_wait_power_domain_off(pd);
 }
 
 /*
@@ -1987,6 +2170,32 @@ static void vop2_power_domain_off_work(struct work_struct *work)
 	if (pd->ref_count == 0)
 		vop2_power_domain_off(pd);
 	spin_unlock(&pd->lock);
+}
+
+/*
+ * Don't dynamic turn on/off PD_ESMART at RK3588.
+ * (1) There is a design issue for PD_EMSART when attached
+ *     on VP1/2/3, we found it will trigger POST_BUF_EMPTY irq at vp0
+ *     in splice mode.
+ * (2) PD_ESMART will be closed at esmart layers attathed on VPs
+ *     config done + FS, but different VP FS time is different, this
+ *     maybe lead to PD_ESMART closed at wrong time and display error.
+ * (3) PD_ESMART power up maybe have 4 us delay, this will lead to POST_BUF_EMPTY.
+ *
+ * Don't dynamic turn on/off RK3576 PD_ESMART and PD_CLUSTER.
+ * (1) The 4 ESMART win share one PD_ESMART and 2 CLUSTER win share one PD_CLUSTER
+ * (2) The 4 ESMART win and 2 CLUSTER win maybe used by different VP
+ * (3) But different VP FS time is different, this maybe lead to PD up and down at
+       unexpected time.
+ */
+static bool vop2_ignore_dynamic_control_sub_pd(struct vop2 *vop2, struct vop2_power_domain *pd)
+{
+	if (vop2->version == VOP_VERSION_RK3588 && pd->data->id == VOP2_PD_ESMART)
+		return true;
+	else if (vop2->version == VOP_VERSION_RK3576)
+		return true;
+	else
+		return false;
 }
 
 static void vop2_win_enable(struct vop2_win *win)
@@ -2008,8 +2217,7 @@ static void vop2_win_enable(struct vop2_win *win)
 	 */
 	if (!VOP_WIN_GET_REG_BAK(win->vop2, win, enable)) {
 		if (win->pd) {
-			if ((win->pd->data->id == VOP2_PD_ESMART && win->vop2->version == VOP_VERSION_RK3588) ||
-			    win->vop2->version == VOP_VERSION_RK3576)
+			if (vop2_ignore_dynamic_control_sub_pd(win->vop2, win->pd))
 				return;
 
 			vop2_power_domain_get(win->pd);
@@ -2034,6 +2242,8 @@ static void vop2_win_multi_area_disable(struct vop2_win *parent)
 static void vop2_win_disable(struct vop2_win *win, bool skip_splice_win)
 {
 	struct vop2 *vop2 = win->vop2;
+	struct vop2_video_port *vp = NULL;
+	uint32_t vp_id;
 
 	/* Disable the right splice win */
 	if (win->splice_win && !skip_splice_win) {
@@ -2041,7 +2251,7 @@ static void vop2_win_disable(struct vop2_win *win, bool skip_splice_win)
 		win->splice_win = NULL;
 	}
 
-	if (VOP_WIN_GET(vop2, win, enable) || VOP_WIN_GET_REG_BAK(vop2, win, enable)) {
+	if (VOP_WIN_GET_REG_BAK(vop2, win, enable)) {
 		VOP_WIN_SET(vop2, win, enable, 0);
 		/*
 		 * at rk3576 platform, the esmart1/3 can merge from vp1, but the enable bit: port0_extra_alpha_en
@@ -2085,23 +2295,22 @@ static void vop2_win_disable(struct vop2_win *win, bool skip_splice_win)
 			VOP_CLUSTER_SET(vop2, win, dci_en, 0);
 
 		if (win->pd) {
+			if (!vop2_ignore_dynamic_control_sub_pd(vop2, win->pd)) {
+				vop2_power_domain_put(win->pd);
+				win->pd->vp_mask &= ~win->vp_mask;
+			}
+		}
 
-			/*
-			 * Don't dynamic turn on/off PD_ESMART at RK3588.
-			 * (1) There is a design issue for PD_EMSART when attached
-			 *     on VP1/2/3, we found it will trigger POST_BUF_EMPTY irq at vp0
-			 *     in splice mode.
-			 * (2) PD_ESMART will be closed at esmart layers attathed on VPs
-			 *     config done + FS, but different VP FS time is different, this
-			 *     maybe lead to PD_ESMART closed at wrong time and display error.
-			 * (3) PD_ESMART power up maybe have 4 us delay, this will lead to POST_BUF_EMPTY.
-			 */
-			if ((win->pd->data->id == VOP2_PD_ESMART && vop2->version == VOP_VERSION_RK3588) ||
-			     vop2->version == VOP_VERSION_RK3576)
+		if (!vop2_cluster_sub_window(win) && !vop2_multi_area_sub_window(win)) {
+			vp_id = ffs(win->vp_mask) - 1;
+			if (vp_id >= ROCKCHIP_MAX_CRTC) {
+				DRM_ERROR("%s unsupported vp_id: %d, win->vp_mask:0x%x\n",
+					  win->name, vp_id, win->vp_mask);
 				return;
-
-			vop2_power_domain_put(win->pd);
-			win->pd->vp_mask &= ~win->vp_mask;
+			}
+			vp = &vop2->vps[vp_id];
+			if (vp->reserved_plane_phy_id != ROCKCHIP_VOP2_PHY_ID_INVALID)
+				vp->win_cfg_done_bits |= BIT(win->reg_done_bit);
 		}
 	}
 
@@ -2113,12 +2322,12 @@ static void vop2_win_disable(struct vop2_win *win, bool skip_splice_win)
 
 static inline void vop2_write_lut(struct vop2 *vop2, uint32_t offset, uint32_t v)
 {
-	writel(v, vop2->lut_regs + offset);
+	writel(v, vop2->lut_res.regs + offset);
 }
 
 static inline uint32_t vop2_read_lut(struct vop2 *vop2, uint32_t offset)
 {
-	return readl(vop2->lut_regs + offset);
+	return readl(vop2->lut_res.regs + offset);
 }
 
 static bool is_linear_10bit_yuv(uint32_t format)
@@ -2143,6 +2352,56 @@ static bool is_argb1555_format(uint32_t format)
 		return true;
 	default:
 		return false;
+	}
+}
+
+static enum vop2_data_format vop2_convert_cluster_format(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_XRGB2101010:
+	case DRM_FORMAT_ARGB2101010:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ABGR2101010:
+		return VOP2_FMT_XRGB101010;
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+		return VOP2_FMT_ARGB8888;
+	case DRM_FORMAT_RGB888:
+	case DRM_FORMAT_BGR888:
+		return VOP2_FMT_RGB888_YUV444;
+	case DRM_FORMAT_RGB565:
+	case DRM_FORMAT_BGR565:
+	case DRM_FORMAT_ARGB1555:
+	case DRM_FORMAT_ABGR1555:
+	case DRM_FORMAT_XRGB1555:
+	case DRM_FORMAT_XBGR1555:
+		return VOP2_FMT_RGB565;
+	case DRM_FORMAT_NV12:
+	case DRM_FORMAT_NV21:
+	case DRM_FORMAT_YUV420_8BIT:
+		return VOP2_FMT_YUV420SP;
+	case DRM_FORMAT_NV15:
+	case DRM_FORMAT_YUV420_10BIT:
+		return VOP2_FMT_YUV420SP_10;
+	case DRM_FORMAT_NV16:
+	case DRM_FORMAT_NV61:
+	case DRM_FORMAT_YUYV:
+		return VOP2_FMT_YUV422SP;
+	case DRM_FORMAT_NV20:
+	case DRM_FORMAT_Y210:
+		return VOP2_FMT_YUV422SP_10;
+	case DRM_FORMAT_NV24:
+	case DRM_FORMAT_NV42:
+	case DRM_FORMAT_VUY888:
+		return VOP2_FMT_YUV444SP;
+	case DRM_FORMAT_NV30:
+	case DRM_FORMAT_VUY101010:
+		return VOP2_FMT_YUV444SP_10;
+	default:
+		DRM_ERROR("unsupported format %p4cc\n", &format);
+		return -EINVAL;
 	}
 }
 
@@ -2239,8 +2498,6 @@ static enum vop2_afbc_format vop2_convert_afbc_format(uint32_t format)
 		DRM_WARN_ONCE("unsupported AFBC format %p4cc\n", &format);
 		return VOP2_AFBC_FMT_INVALID;
 	}
-
-	return VOP2_AFBC_FMT_INVALID;
 }
 
 static enum vop2_tiled_format vop2_convert_tiled_format(uint32_t format)
@@ -2265,8 +2522,6 @@ static enum vop2_tiled_format vop2_convert_tiled_format(uint32_t format)
 		DRM_WARN_ONCE("unsupported tiled format %p4cc\n", &format);
 		return VOP2_TILED_FMT_INVALID;
 	}
-
-	return VOP2_TILED_FMT_INVALID;
 }
 
 static enum vop3_tiled_format vop3_convert_tiled_format(uint32_t format, uint32_t tile_mode)
@@ -2297,8 +2552,6 @@ static enum vop3_tiled_format vop3_convert_tiled_format(uint32_t format, uint32_
 		DRM_WARN_ONCE("unsupported tiled format %p4cc\n", &format);
 		return VOP3_TILED_FMT_INVALID;
 	}
-
-	return VOP3_TILED_FMT_INVALID;
 }
 
 static enum vop2_wb_format vop2_convert_wb_format(uint32_t format)
@@ -2320,7 +2573,7 @@ static enum vop2_wb_format vop2_convert_wb_format(uint32_t format)
 
 static void vop2_set_system_status(struct vop2 *vop2, bool is_enabled)
 {
-	unsigned int nports = hweight8(vop2->active_vp_mask);
+	unsigned int nports = hweight8(vop2->active_display_mask);
 
 	if (is_enabled) {
 		if (nports == 2)
@@ -2449,7 +2702,8 @@ static bool vop3_output_rb_swap(struct rockchip_crtc_state *vcstate)
 	 * The default component order of serial rgb3x8 formats
 	 * is BGR. So it is needed to enable RB swap.
 	 */
-	if (bus_format == MEDIA_BUS_FMT_RGB888_3X8 ||
+	if (bus_format == MEDIA_BUS_FMT_BGR888_1X24 ||
+	    bus_format == MEDIA_BUS_FMT_RGB888_3X8 ||
 	    bus_format == MEDIA_BUS_FMT_RGB888_DUMMY_4X8)
 		return true;
 	else
@@ -2569,9 +2823,28 @@ static inline bool vop2_cluster_sub_window(struct vop2_win *win)
 	return (win->feature & WIN_FEATURE_CLUSTER_SUB);
 }
 
+static inline bool vop2_cursor_window(struct vop2_win *win)
+{
+	return  (win->feature & WIN_FEATURE_HW_CURSOR);
+}
+
 static inline bool vop2_has_feature(struct vop2 *vop2, uint64_t feature)
 {
 	return (vop2->data->feature & feature);
+}
+
+static bool vop2_supported_argb1555(struct vop2 *vop2, struct vop2_win *win)
+{
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_win_data *win_data = &vop2_data->win[win->win_id];
+	const u32 *format = win_data->formats;
+	int i;
+
+	for (i = 0; i < win_data->nformats; i++) {
+		if ((format[i] == DRM_FORMAT_ARGB1555) || (format[i] == DRM_FORMAT_ABGR1555))
+			return true;
+	}
+	return false;
 }
 
 /*
@@ -2620,14 +2893,22 @@ static uint32_t vop2_afbc_transform_offset(struct vop2 *vop2, struct vop2_plane_
 
 	if (is_vop3(vop2) && vop2->version != VOP_VERSION_RK3528) {
 		uint32_t vir_height = fb->height;
-		u8 block_w;
+		u8 block_w, block_h;
 
-		if (IS_ROCKCHIP_RFBC_MOD(fb->modifier))
+		if (IS_ROCKCHIP_RFBC_MOD(fb->modifier)) {
 			block_w = 64;
-		else if (fb->modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_32x8)
+			block_h = 4;
+		} else if (fb->modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_32x8) {
 			block_w = 32;
-		else
+			block_h = 8;
+		} else {
 			block_w = 16;
+			block_h = 16;
+		}
+		if (!IS_ALIGNED(vir_height, block_h)) {
+			DRM_WARN("FBC fb vir height[%d] should aligned as block height[%d]", vir_height, block_h);
+			vir_height = ALIGN(vir_height, block_h);
+		}
 
 		if (vpstate->xmirror_en) {
 			transform_tmp = ALIGN(act_xoffset + width, block_w);
@@ -2636,11 +2917,14 @@ static uint32_t vop2_afbc_transform_offset(struct vop2 *vop2, struct vop2_plane_
 			transform_xoffset = act_xoffset % block_w;
 		}
 
+		if (vpstate->afbc_half_block_en)
+			block_h /= 2;
+
 		if (vpstate->ymirror_en) {
 			transform_tmp = vir_height - act_yoffset - height;
-			transform_yoffset = transform_tmp % 4;
+			transform_yoffset = transform_tmp % block_h;
 		} else {
-			transform_yoffset = act_yoffset % 4;
+			transform_yoffset = act_yoffset % block_h;
 		}
 
 		return (transform_xoffset & 0x3f) | ((transform_yoffset & 0x3f) << 16);
@@ -2890,8 +3174,11 @@ static void vop2_setup_scale(struct vop2 *vop2, struct vop2_win *win,
 	const struct vop2_win_data *win_data = &vop2_data->win[win->win_id];
 	struct vop2_plane_state *vpstate = to_vop2_plane_state(pstate);
 	struct drm_framebuffer *fb = pstate->fb;
+	struct drm_crtc *crtc = pstate->crtc;
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	uint32_t pixel_format = fb->format->format;
 	const struct drm_format_info *info = drm_format_info(pixel_format);
+	struct drm_display_mode *mode = &crtc->state->adjusted_mode;
 	uint8_t hsub = info->hsub;
 	uint8_t vsub = info->vsub;
 	uint16_t cbcr_src_w = src_w / hsub;
@@ -2941,12 +3228,22 @@ static void vop2_setup_scale(struct vop2 *vop2, struct vop2_win *win,
 		}
 	} else {
 		if (win_data->vsd_filter_mode == VOP2_SCALE_DOWN_ZME) {
-			if (src_h >= (8 * dst_h)) {
-				ygt4 = 1;
-				src_h >>= 2;
-			} else if (src_h >= (4 * dst_h)) {
-				ygt2 = 1;
-				src_h >>= 1;
+			if (dst_h < mode->hdisplay >> 1) {
+				if (src_h >= (6 * dst_h)) {
+					ygt4 = 1;
+					src_h >>= 2;
+				} else if (src_h >= (3 * dst_h)) {
+					ygt2 = 1;
+					src_h >>= 1;
+				}
+			} else {
+				if (src_h >= (8 * dst_h)) {
+					ygt4 = 1;
+					src_h >>= 2;
+				} else if (src_h >= (4 * dst_h)) {
+					ygt2 = 1;
+					src_h >>= 1;
+				}
 			}
 		} else {
 			if (src_h >= (4 * dst_h)) {
@@ -2961,6 +3258,9 @@ static void vop2_setup_scale(struct vop2 *vop2, struct vop2_win *win,
 
 	yrgb_hor_scl_mode = scl_get_scl_mode(src_w, dst_w);
 	yrgb_ver_scl_mode = scl_get_scl_mode(src_h, dst_h);
+
+	if (yrgb_hor_scl_mode == SCALE_DOWN || yrgb_ver_scl_mode == SCALE_DOWN)
+		vp->has_scale_down_layer = true;
 
 	if (yrgb_hor_scl_mode == SCALE_UP)
 		hscl_filter_mode = win_data->hsu_filter_mode;
@@ -3048,18 +3348,22 @@ static void vop2_setup_scale(struct vop2 *vop2, struct vop2_win *win,
 					ygt4 = 1;
 				else if ((cbcr_src_h >= 100 * dst_h / 65) && (cbcr_src_h < 100 * dst_h / 35))
 					ygt2 = 1;
+			} else if (win_data->vsd_filter_mode == VOP2_SCALE_DOWN_ZME &&
+				   dst_h < mode->hdisplay >> 1) {
+				if (cbcr_src_h >= (6 * dst_h))
+					ygt4 = 1;
+				else if (cbcr_src_h >= (3 * dst_h))
+					ygt2 = 1;
+			} else if (win_data->vsd_filter_mode == VOP2_SCALE_DOWN_ZME) {
+				if (cbcr_src_h >= (8 * dst_h))
+					ygt4 = 1;
+				else if (cbcr_src_h >= (4 * dst_h))
+					ygt2 = 1;
 			} else {
-				if (win_data->vsd_filter_mode == VOP2_SCALE_DOWN_ZME) {
-					if (cbcr_src_h >= (8 * dst_h))
-						ygt4 = 1;
-					else if (cbcr_src_h >= (4 * dst_h))
-						ygt2 = 1;
-				} else {
-					if (cbcr_src_h >= (4 * dst_h))
-						ygt4 = 1;
-					else if (cbcr_src_h >= (2 * dst_h))
-						ygt2 = 1;
-				}
+				if (cbcr_src_h >= (4 * dst_h))
+					ygt4 = 1;
+				else if (cbcr_src_h >= (2 * dst_h))
+					ygt2 = 1;
 			}
 
 			if (ygt4)
@@ -3144,7 +3448,7 @@ static enum vop_csc_format vop2_convert_csc_mode(enum drm_color_encoding color_e
 		break;
 
 	default:
-		DRM_ERROR("Unsuport color_encoding:%d\n", color_encoding);
+		DRM_ERROR("Unsupported color_encoding:%d\n", color_encoding);
 	}
 
 	return csc_mode;
@@ -3234,20 +3538,39 @@ static void vop2_setup_csc_mode(struct vop2_video_port *vp,
 	int is_output_yuv = vcstate->yuv_overlay;
 	struct vop2_win *win = to_vop2_win(pstate->plane);
 	int csc_y2r_bit_depth = CSC_10BIT_DEPTH;
+	int input_color_range = pstate->color_range;
 
 	if (win->feature & WIN_FEATURE_Y2R_13BIT_DEPTH)
 		csc_y2r_bit_depth = CSC_13BIT_DEPTH;
 
+	if ((win->feature & WIN_FEATURE_DCI) && vpstate->dci_data) {
+		is_input_yuv = true;
+		input_color_range = DRM_COLOR_YCBCR_FULL_RANGE;
+	}
+
 	vpstate->y2r_en = 0;
 	vpstate->r2y_en = 0;
 	vpstate->csc_mode = 0;
+
+	/**
+	 * DOVI core1 input format must YUV422, VOP win will do:
+	 * [YUV420/422 -> YUV444], [YUV444 -> YUV422] -> core1
+	 * DOVI core2 input format must RGB
+	 */
+	if (vop2_is_dovi_mode(vp)) {
+		if (vpstate->dovi_input_type && !is_input_yuv)
+			drm_err(vp->vop2, "DOVI core1 input format must YUV format\n");
+		if (!vpstate->dovi_input_type && is_input_yuv)
+			drm_err(vp->vop2, "DOVI core2 input format must RGB format\n");
+		return;
+	}
 
 	if (is_vop3(vp->vop2)) {
 		if (vpstate->hdr_in) {
 			if (is_input_yuv) {
 				vpstate->y2r_en = 1;
 				vpstate->csc_mode = vop2_convert_csc_mode(pstate->color_encoding,
-									  pstate->color_range,
+									  input_color_range,
 									  CSC_13BIT_DEPTH);
 			}
 			return;
@@ -3255,7 +3578,7 @@ static void vop2_setup_csc_mode(struct vop2_video_port *vp,
 			if (is_input_yuv) {
 				vpstate->y2r_en = 1;
 				vpstate->csc_mode = vop2_convert_csc_mode(pstate->color_encoding,
-									  pstate->color_range,
+									  input_color_range,
 									  csc_y2r_bit_depth);
 			}
 			return;
@@ -3291,15 +3614,16 @@ static void vop2_setup_csc_mode(struct vop2_video_port *vp,
 		}
 	}
 
-	if ((win->feature & WIN_FEATURE_DCI) && vpstate->dci_data)
-		is_input_yuv = true;
-
 	if (is_input_yuv && !is_output_yuv) {
 		vpstate->y2r_en = 1;
-		vpstate->csc_mode = vop2_convert_csc_mode(pstate->color_encoding, pstate->color_range, csc_y2r_bit_depth);
+		vpstate->csc_mode = vop2_convert_csc_mode(pstate->color_encoding,
+							  input_color_range,
+							  csc_y2r_bit_depth);
 	} else if (!is_input_yuv && is_output_yuv) {
 		vpstate->r2y_en = 1;
-		vpstate->csc_mode = vop2_convert_csc_mode(vcstate->color_encoding, vcstate->color_range, CSC_10BIT_DEPTH);
+		vpstate->csc_mode = vop2_convert_csc_mode(vcstate->color_encoding,
+							  vcstate->color_range,
+							  CSC_10BIT_DEPTH);
 
 		/**
 		 * VOP YUV overlay only can support YUV limit range, so force
@@ -3314,14 +3638,33 @@ static void vop2_setup_csc_mode(struct vop2_video_port *vp,
 	}
 }
 
+static void vop2_axi_disable_irqs(struct vop2 *vop2)
+{
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop_intr *intr;
+	uint32_t irqs = BUS_ERROR_INTR | MMU_EN_INTR | WB_UV_FIFO_FULL_INTR |
+				WB_YRGB_FIFO_FULL_INTR | WB_COMPLETE_INTR;
+	uint32_t i;
+
+	for (i = 0; i < vop2_data->nr_axi_intr; i++) {
+		if (is_used_axi(vop2, i) == false)
+			continue;
+		intr = &vop2_data->axi_intr[i];
+		VOP_INTR_SET_TYPE(vop2, intr, clear, irqs, 1);
+		VOP_INTR_SET_TYPE(vop2, intr, enable, irqs, 0);
+	}
+}
+
 static void vop2_axi_irqs_enable(struct vop2 *vop2)
 {
 	const struct vop2_data *vop2_data = vop2->data;
 	const struct vop_intr *intr;
-	uint32_t irqs = BUS_ERROR_INTR | MMU_EN_INTR;
+	uint32_t irqs = BUS_ERROR_INTR | MMU_EN_INTR | WB_COMPLETE_INTR;
 	uint32_t i;
 
 	for (i = 0; i < vop2_data->nr_axi_intr; i++) {
+		if (is_used_axi(vop2, i) == false)
+			continue;
 		intr = &vop2_data->axi_intr[i];
 		VOP_INTR_SET_TYPE(vop2, intr, clear, irqs, 1);
 		VOP_INTR_SET_TYPE(vop2, intr, enable, irqs, 1);
@@ -3575,6 +3918,7 @@ static int vop2_wb_encoder_atomic_check(struct drm_encoder *encoder,
 	struct vop2_wb_connector_state *wb_state = to_wb_state(conn_state);
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(cstate);
 	struct vop2_video_port *vp = to_vop2_video_port(cstate->crtc);
+	struct vop2 *vop2 = vp->vop2;
 	struct drm_framebuffer *fb;
 	struct drm_gem_object *obj, *uv_obj;
 	struct rockchip_gem_object *rk_obj, *rk_uv_obj;
@@ -3588,6 +3932,7 @@ static int vop2_wb_encoder_atomic_check(struct drm_encoder *encoder,
 		cstate->connectors_changed = false;
 		DRM_DEBUG("VP%d force change connectors_changed to false when only wb changed\n", vp->id);
 	}
+
 	if (!conn_state->writeback_job || !conn_state->writeback_job->fb)
 		return 0;
 
@@ -3597,6 +3942,16 @@ static int vop2_wb_encoder_atomic_check(struct drm_encoder *encoder,
 	if (!fb->format->is_yuv && is_yuv_output(vcstate->bus_format)) {
 		DRM_ERROR("YUV2RGB is not supported by writeback\n");
 		return -EINVAL;
+	}
+
+	/*
+	 * For vop version of rk3568/88, a non-16pixel-aligned width will be round
+	 * down to 16 pixel aligned by VOP hardware.
+	 */
+	if (vop2->version <= VOP_VERSION_RK3588) {
+		if (fb->width & 0xf)
+			drm_warn(vop2->drm_dev, "writeback width will be aligned down to %d\n",
+				 ALIGN_DOWN(fb->width, 16));
 	}
 
 	if ((fb->width > cstate->mode.hdisplay) ||
@@ -3689,7 +4044,9 @@ static void vop2_wb_irqs_enable(struct vop2 *vop2)
 	const struct vop_intr *intr = &vop2_data->axi_intr[0];
 	uint32_t irqs = WB_UV_FIFO_FULL_INTR | WB_YRGB_FIFO_FULL_INTR;
 
-	VOP_INTR_SET_TYPE(vop2, intr, clear, irqs, 1);
+	if (is_vop3(vop2))
+		irqs |= WB_COMPLETE_INTR;
+
 	VOP_INTR_SET_TYPE(vop2, intr, enable, irqs, 1);
 }
 
@@ -3697,7 +4054,7 @@ static uint32_t vop2_read_and_clear_wb_irqs(struct vop2 *vop2)
 {
 	const struct vop2_data *vop2_data = vop2->data;
 	const struct vop_intr *intr = &vop2_data->axi_intr[0];
-	uint32_t irqs = WB_UV_FIFO_FULL_INTR | WB_YRGB_FIFO_FULL_INTR;
+	uint32_t irqs = WB_UV_FIFO_FULL_INTR | WB_YRGB_FIFO_FULL_INTR | WB_COMPLETE_INTR;
 	uint32_t val;
 
 	val = VOP_INTR_GET_TYPE(vop2, intr, status, irqs);
@@ -3721,6 +4078,9 @@ static void vop2_wb_commit(struct drm_crtc *crtc)
 	uint32_t fifo_throd;
 	uint8_t r2y;
 
+	if (!vop2->wb.regs)
+		return;
+
 	if (!conn_state)
 		return;
 	wb_state = to_wb_state(conn_state);
@@ -3732,19 +4092,25 @@ static void vop2_wb_commit(struct drm_crtc *crtc)
 		struct drm_framebuffer *fb = conn_state->writeback_job->fb;
 
 		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_WB,
-				 "Enable wb %ux%u fmt: %u pitches: %d addr: %pad\n",
+				 "Enable wb %ux%u fmt: %u pitches: %d addr: %pad",
 				 fb->width, fb->height, wb_state->format,
 				 fb->pitches[0], &wb_state->yrgb_addr);
 
 		drm_writeback_queue_job(wb_conn, conn_state);
-		conn_state->writeback_job = NULL;
+		if (!vp->enabled_win_mask) {
+			drm_warn(vop2->drm_dev, "Writeback can not work when all plane are disabled!");
+			drm_writeback_signal_completion(&vop2->wb.conn, 0);
+			return;
+		}
 
-		spin_lock_irqsave(&wb->job_lock, flags);
-		wb->jobs[wb->job_index].pending = true;
-		wb->job_index++;
-		if (wb->job_index >= VOP2_WB_JOB_MAX)
-			wb->job_index = 0;
-		spin_unlock_irqrestore(&wb->job_lock, flags);
+		if (vop2->version < VOP_VERSION_RK3576) {
+			spin_lock_irqsave(&wb->job_lock, flags);
+			wb->jobs[wb->job_index].pending = true;
+			wb->job_index++;
+			if (wb->job_index >= VOP2_WB_JOB_MAX)
+				wb->job_index = 0;
+			spin_unlock_irqrestore(&wb->job_lock, flags);
+		}
 
 		fifo_throd = fb->pitches[0] >> 4;
 		if (fifo_throd >= vop2->data->wb->fifo_depth)
@@ -3861,7 +4227,7 @@ static void vop2_crtc_load_lut(struct drm_crtc *crtc)
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
 
-	if (!vop2->is_enabled || !vp->lut || !vop2->lut_regs)
+	if (!vop2->is_enabled || !vp->lut || !vop2->lut_res.regs)
 		return;
 
 	if (vop2->version == VOP_VERSION_RK3568) {
@@ -4049,6 +4415,16 @@ static void vop2_attach_cubic_lut_prop(struct drm_crtc *crtc, unsigned int cubic
 	drm_object_attach_property(&crtc->base, private->cubic_lut_size_prop, cubic_lut_size);
 }
 
+static bool vop2_skip_shared_vp(struct vop2 *vop2, int id)
+{
+	return vop2->shared_mode_res.shared_mode && !(vop2->shared_mode_res.vp_mask & BIT(id));
+}
+
+static bool vop2_skip_shared_plane(struct vop2 *vop2, int id)
+{
+	return vop2->shared_mode_res.shared_mode && !(vop2->shared_mode_res.plane_mask & BIT(id));
+}
+
 static void vop2_cubic_lut_init(struct vop2 *vop2)
 {
 	const struct vop2_data *vop2_data = vop2->data;
@@ -4058,6 +4434,8 @@ static void vop2_cubic_lut_init(struct vop2 *vop2)
 	int i;
 
 	for (i = 0; i < vop2_data->nr_vps; i++) {
+		if (vop2_skip_shared_vp(vop2, i))
+			continue;
 		vp = &vop2->vps[i];
 		crtc = &vp->rockchip_crtc.crtc;
 		if (!crtc->dev)
@@ -4134,6 +4512,10 @@ static void vop3_layer_map_initial(struct vop2 *vop2, uint32_t current_vp_id)
 {
 	uint16_t vp_id;
 	struct drm_plane *plane = NULL;
+	int i = 0;
+
+	for (i = 0; i < vop2->data->nr_vps; i++)
+		vop2->vps[i].win_mask = 0;
 
 	drm_for_each_plane(plane, vop2->drm_dev) {
 		struct vop2_win *win = to_vop2_win(plane);
@@ -4213,7 +4595,7 @@ static void vop2_layer_map_initial(struct vop2 *vop2, uint32_t current_vp_id)
 
 static void rk3588_vop2_regsbak(struct vop2 *vop2)
 {
-	uint32_t *base = vop2->regs;
+	uint32_t *base = vop2->base_res.regs;
 	int i;
 
 	/*
@@ -4243,6 +4625,87 @@ static int vop3_get_esmart_lb_mode(struct vop2 *vop2)
 	return vop2->data->esmart_lb_mode_map[0].lb_map_value;
 }
 
+static bool vop2_non_overlay_mode(struct vop2 *vop2)
+{
+	struct vop2_video_port *vp;
+	int i;
+	bool non_ovl_mode = true;
+
+	for (i = 0; i < vop2->data->nr_vps; i++) {
+		vp = &vop2->vps[i];
+		if (vp->nr_layers > 1 || vp->has_scale_down_layer) {
+			non_ovl_mode = false;
+			break;
+		}
+	}
+
+	return non_ovl_mode;
+}
+
+/*
+ * POST_BUF_EMPTY will cause hundreds thousands of interrupts strom per
+ * second.
+ */
+
+#define POST_BUF_EMPTY_COUNT_PER_MINUTE    100
+static DEFINE_RATELIMIT_STATE(post_buf_empty_handler_rate, 5 * HZ, 10);
+
+static int vop2_post_buf_empty_handler_rate_limit(void)
+{
+	return __ratelimit(&post_buf_empty_handler_rate);
+}
+
+static void vop2_reset_post_buf_empty_handler_rate_limit(struct vop2 *vop2)
+{
+	vop2->post_buf_empty.begin = 0;
+	vop2->post_buf_empty.count = 0;
+}
+
+static void vop2_handle_post_buf_empty(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct rockchip_drm_private *private = vop2->drm_dev->dev_private;
+	struct vop2_err_event *event = &vop2->post_buf_empty;
+	enum rockchip_drm_error_event_type type;
+
+	if (!vop2->report_post_buf_empty)
+		return;
+
+	/*
+	 * No need to handle POST_BUF_EMPTY if we are in iommu fault,
+	 * because we will try to recovery from the iommu fault handle
+	 */
+	if (vop2->iommu_fault_in_progress)
+		return;
+
+	if (!event->begin)
+		event->begin = jiffies;
+
+	if (vop2_post_buf_empty_handler_rate_limit())
+		event->count++;
+
+	if (time_is_before_jiffies(event->begin + 60 * HZ)) {
+		if (event->count >= POST_BUF_EMPTY_COUNT_PER_MINUTE) {
+			/*
+			 * Request userspace disable then enable all display
+			 * pipeline if still POST_BUF_EMPTY in non-overlay
+			 * and non-scale mode
+			 */
+			if (vop2_non_overlay_mode(vop2))
+				type = ROCKCHIP_DRM_ERROR_EVENT_REQUEST_RESET;
+			else
+				type = ROCKCHIP_DRM_ERROR_EVENT_POST_BUF_EMPTY;
+			rockchip_drm_send_error_event(private, type);
+		}
+
+		DRM_DEV_ERROR(vop2->dev, "post_buf_err event count: %lld\n", event->count);
+
+		event->begin = 0;
+		event->count = 0;
+	}
+}
+
 static void vop2_initial(struct drm_crtc *crtc)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
@@ -4266,6 +4729,8 @@ static void vop2_initial(struct drm_crtc *crtc)
 			return;
 		}
 
+		vop2->aclk_current_freq = clk_get_rate(vop2->aclk);
+
 		if (vop2_soc_is_rk3566())
 			VOP_CTRL_SET(vop2, otp_en, 1);
 
@@ -4277,19 +4742,56 @@ static void vop2_initial(struct drm_crtc *crtc)
 		 */
 		if (vop2->version == VOP_VERSION_RK3588) {
 			struct vop2_power_domain *esmart_pd = vop2_find_pd_by_id(vop2, VOP2_PD_ESMART);
+			u32 pd_offset = esmart_pd->data->regs->pd.offset;
 
+			/*
+			 * Get power_ctrl default value and backup to regsbak,
+			 * so we can config pd register correctly as expected.
+			 */
+			vop2->regsbak[pd_offset >> 2] = vop2_readl(vop2, pd_offset);
 			if (vop2_power_domain_status(esmart_pd))
 				esmart_pd->on = true;
 			else
 				vop2_power_domain_on(esmart_pd);
+
+			if (vop2->data->nr_dscs) {
+				struct vop2_dsc *dsc;
+				int i = 0;
+
+				for (i = 0; i < vop2->data->nr_dscs; i++) {
+					dsc = &vop2->dscs[i];
+
+					if (!dsc->pd)
+						continue;
+
+					/* To access dsc register must after enable dsc pd and release reset */
+					if (!vop2_power_domain_status(dsc->pd) ||
+					    !VOP_MODULE_GET(vop2, dsc, rst_deassert))
+						continue;
+
+					dsc->enabled = VOP_MODULE_GET(vop2, dsc, dsc_en);
+
+					if (dsc->enabled) {
+						dsc->attach_vp_id = VOP_MODULE_GET(vop2, dsc,
+										   dsc_port_sel);
+						dsc->pd->vp_mask = BIT(dsc->attach_vp_id);
+						dsc->pd->on = true;
+						dsc->pd->ref_count++;
+					}
+				}
+			}
 		} else {
 			struct vop2_power_domain *pd, *n;
 
 			list_for_each_entry_safe_reverse(pd, n, &vop2->pd_list_head, list) {
-				if (vop2_power_domain_status(pd))
+				if (vop2_power_domain_status(pd)) {
 					pd->on = true;
-				else
+				} else {
+					u32 pd_offset = pd->data->regs->pd.offset;
+
+					vop2->regsbak[pd_offset >> 2] = vop2_readl(vop2, pd_offset);
 					vop2_power_domain_on(pd);
+				}
 			}
 		}
 
@@ -4299,10 +4801,11 @@ static void vop2_initial(struct drm_crtc *crtc)
 		if (vop2->version == VOP_VERSION_RK3588)
 			rk3588_vop2_regsbak(vop2);
 		else
-			memcpy(vop2->regsbak, vop2->regs, vop2->len);
-
-		VOP_MODULE_SET(vop2, wb, axi_yrgb_id, 0xd);
-		VOP_MODULE_SET(vop2, wb, axi_uv_id, 0xe);
+			memcpy(vop2->regsbak, vop2->base_res.regs, vop2->len);
+		if (vop2->wb.regs) {
+			VOP_MODULE_SET(vop2, wb, axi_yrgb_id, 0xd);
+			VOP_MODULE_SET(vop2, wb, axi_uv_id, 0xe);
+		}
 		vop2_wb_cfg_done(vp);
 
 		if (is_vop3(vop2)) {
@@ -4318,16 +4821,14 @@ static void vop2_initial(struct drm_crtc *crtc)
 			vop2_mask_write(vop2, 0x700, 0x3, 4, 0, 0, true);
 
 		if (vop2->version == VOP_VERSION_RK3576) {
-			/* Default use rkiommu 1.0 for axi0 */
-			VOP_CTRL_SET(vop2, rkmmu_v2_en, 0);
-
-			/* Init frc2.0 config */
-			vop2_writel(vop2, 0xca0, 0xc8);
-			vop2_writel(vop2, 0xca4, 0x01000100);
-			vop2_writel(vop2, 0xca8, 0x03ff0100);
-			vop2_writel(vop2, 0xda0, 0xc8);
-			vop2_writel(vop2, 0xda4, 0x01000100);
-			vop2_writel(vop2, 0xda8, 0x03ff0100);
+			/* reserved plane mode will enable iommu bypass for rtos reserved plane display,
+			 * but rkiommu 2.0 can't support iommu bypass function, so use rkiommu 1.0
+			 * at reserved plane mode by default, others will use rkiommu 2.0 by default.
+			 */
+			if (vop2->enable_reserved_plane)
+				VOP_CTRL_SET(vop2, rkmmu_v2_en, 0);
+			else /* Default use rkiommu 2.0 for axi0 */
+				VOP_CTRL_SET(vop2, rkmmu_v2_en, 1);
 
 			if (vop2->merge_irq == true)
 				VOP_CTRL_SET(vop2, vp_intr_merge_en, 1);
@@ -4338,8 +4839,8 @@ static void vop2_initial(struct drm_crtc *crtc)
 		 * After vop initialization, keep sw_sharp_enable always on.
 		 * Only enable/disable sharp submodule to avoid black screen.
 		 */
-		if (vp_data->feature & VOP_FEATURE_POST_SHARP)
-			writel(0x1, vop2->sharp_regs);
+		if (vp_data->feature & VOP_FEATURE_POST_SHARP && !vp->sharp_disabled)
+			writel(0x1, vop2->sharp_res.regs);
 
 		/* disable immediately enable bit for dp */
 		VOP_CTRL_SET(vop2, dp0_regdone_imd_en, 0);
@@ -4455,6 +4956,8 @@ static void vop2_power_domain_off_by_disabled_vp(struct vop2_power_domain *pd)
 		for (i = 0; i < win_num; i++) {
 			phys_id = ffs(module_id_mask) - 1;
 			module_id_mask &= ~BIT(phys_id);
+			if (vop2_skip_shared_plane(vop2, phys_id))
+				continue;
 			win = vop2_find_win_by_phys_id(vop2, phys_id);
 			vp_id = ffs(win->vp_mask) - 1;
 
@@ -4496,6 +4999,8 @@ static void vop2_power_domain_off_by_disabled_vp(struct vop2_power_domain *pd)
 	}
 
 	if (vp) {
+		if (vp->dclk_switch)
+			clk_prepare_enable(vp->dclk_switch);
 		ret = clk_prepare_enable(vp->dclk);
 		if (ret < 0)
 			DRM_DEV_ERROR(vop2->dev, "failed to enable dclk for video port%d - %d\n",
@@ -4514,6 +5019,8 @@ static void vop2_power_domain_off_by_disabled_vp(struct vop2_power_domain *pd)
 			DRM_DEV_INFO(vop2->dev, "wait for vp%d dsp_hold timeout\n", vp->id);
 
 		vop2_dsp_hold_valid_irq_disable(crtc);
+		if (vp->dclk_switch)
+			clk_disable_unprepare(vp->dclk_switch);
 		clk_disable_unprepare(vp->dclk);
 	}
 }
@@ -4521,6 +5028,10 @@ static void vop2_power_domain_off_by_disabled_vp(struct vop2_power_domain *pd)
 static void vop2_power_off_all_pd(struct vop2 *vop2)
 {
 	struct vop2_power_domain *pd, *n;
+
+	/* VOP sub PD will be always on and controlled by SCP */
+	if (vop2->shared_mode_res.shared_mode)
+		return;
 
 	list_for_each_entry_safe_reverse(pd, n, &vop2->pd_list_head, list) {
 		if (vop2_power_domain_status(pd))
@@ -4530,15 +5041,424 @@ static void vop2_power_off_all_pd(struct vop2 *vop2)
 	}
 }
 
+static bool vop2_check_dovi_core_enabled(int id, u32 valid)
+{
+	if (valid & (BIT(id - 1)))
+		return true;
+
+	return false;
+}
+
+/* The dovi always trigger error interrupt, so it's disabled by default */
+static void __maybe_unused vop2_enable_dovi_sys_irqs(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
+	const struct vop_intr *intr = vp_data->intr;
+	uint32_t irqs = DOLBY_CORE1_INTR | DOLBY_CORE2_INTR | DOLBY_CORE3_INTR;
+	struct vop2_dovi_core *dovi_core;
+	int i = 0;
+
+	VOP_INTR_SET_TYPE(vop2, intr, clear, irqs, 1);
+	VOP_INTR_SET_TYPE(vop2, intr, enable, irqs, 1);
+
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+		/* enable memtadata program error and unmatched frame detect error */
+		VOP_MODULE_SET(vop2, dovi_core, interrupt_enable, 3);
+	}
+}
+
+static int vop2_hdr_get_eotf_by_output_mode(int output_mode)
+{
+	switch (output_mode) {
+	case HDR_HDR10:
+		return HDMI_EOTF_SMPTE_ST2084;
+	case HDR_HDRVIVID:
+		return HDMI_EOTF_HDRVIVID;
+	case HDR_HDR10PLUS:
+		return HDMI_EOTF_HDR10PLUS;
+	case HDR_DOVI:
+		return HDMI_EOTF_DOVI;
+	case HDR_NONE:
+	default:
+		return HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	}
+}
+
+static void vop2_dovi_enable(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	struct vop2_dovi_core *dovi_core;
+	struct dovi_regs *dovi_data;
+	struct hdr_extend *hdr_data;
+	int i = 0;
+
+	if (!vcstate->hdr_ext_data)
+		goto DISABLE_DOVI;
+
+	hdr_data = (struct hdr_extend *)vcstate->hdr_ext_data->data;
+	if (!hdr_data || hdr_data->hdr_type != HDR_DOVI)
+		goto DISABLE_DOVI;
+
+	dovi_data = &hdr_data->dovi_data;
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+
+		if (vop2_check_dovi_core_enabled(dovi_core->id, dovi_data->valid)) {
+			VOP_MODULE_SET(vop2, dovi_core, enable, 1);
+		} else {
+			VOP_MODULE_SET(vop2, dovi_core, enable, 0);
+			VOP_MODULE_SET(vop2, dovi_core, lut_update, 0);
+			if (dovi_core->id == 2)
+				VOP_MODULE_SET(vop2, dovi_core, dly_en, 0);
+		}
+	}
+
+	vp->dovi_hdr_en = true;
+	DRM_DEV_DEBUG(vop2->dev, "vp%d dovi enabled\n", vp->id);
+
+	return;
+
+DISABLE_DOVI:
+	if (!vp->dovi_hdr_en)
+		return;
+
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+
+		VOP_MODULE_SET(vop2, dovi_core, enable, 0);
+		VOP_MODULE_SET(vop2, dovi_core, lut_update, 0);
+		if (dovi_core->id == 2)
+			VOP_MODULE_SET(vop2, dovi_core, dly_en, 0);
+	}
+}
+
+static int vop2_dovi_init(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct hdr_extend *hdr_data;
+	unsigned long aclk_rate;
+	int ret = 0;
+
+	if (!vcstate || !vcstate->hdr_ext_data)
+		return 0;
+
+	hdr_data = (struct hdr_extend *)vcstate->hdr_ext_data->data;
+	if (!hdr_data || hdr_data->hdr_type != HDR_DOVI)
+		return 0;
+
+	aclk_rate = clk_get_rate(vop2->aclk);
+	if (!vp->dovi_lut_gem_obj) {
+		vp->dovi_lut_gem_obj =
+			rockchip_gem_create_object(vop2->drm_dev,
+						   VOP2_DOVI_TONE_SCA_AXI_TAB_SIZE * 2,
+						   true, 0);
+
+		if (IS_ERR(vp->dovi_lut_gem_obj)) {
+			drm_err(vop2, "create dovi lut obj failed\n");
+			return 0;
+		}
+	}
+
+	ret = clk_prepare_enable(vop2->aclk_dovi);
+	if (ret < 0)
+		drm_err(vop2, "failed to enable aclk_dovi - %d\n", ret);
+
+	ret = clk_set_parent(vop2->aclk, vop2->aclk_div2_src);
+	if (ret < 0) {
+		drm_err(vop2, "failed to set parent(%s) for %s\n",
+			__clk_get_name(vop2->aclk_div2_src),
+			__clk_get_name(vop2->aclk));
+	}
+	clk_set_rate(vop2->aclk_dovi, aclk_rate);
+	/* vop2_enable_dovi_sys_irqs(crtc); */
+
+	vp->dovi_hdr_mode = true;
+	vop2_dovi_enable(crtc);
+
+	return 0;
+}
+
+static void vop2_dovi_pre_disable(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	struct vop2_dovi_core *dovi_core;
+	int i;
+
+	if (!vp->dovi_hdr_en)
+		return;
+
+	VOP_MODULE_SET(vop2, vp, dp_line_end_mode, 0);
+	VOP_MODULE_SET(vop2, vp, dp_bg_bottom_disable, 0);
+	VOP_MODULE_SET(vop2, vp, dovi_pre_scan_en, 0);
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+		VOP_MODULE_SET(vop2, dovi_core, enable, 0);
+		VOP_MODULE_SET(vop2, dovi_core, lut_update, 0);
+		if (dovi_core->id == 2)
+			VOP_MODULE_SET(vop2, dovi_core, dly_en, 0);
+	}
+	VOP_CTRL_SET(vop2, lut_dma_en, 0);
+}
+
+static void vop2_dovi_post_disable(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	int ret;
+
+	if (!vp->dovi_hdr_en)
+		return;
+
+	ret = clk_set_parent(vop2->aclk, vop2->aclk_root);
+	if (ret < 0)
+		drm_err(vop2,
+			"failed to set aclk vop parent back to aclk vop root\n");
+	clk_disable_unprepare(vop2->aclk_dovi);
+	if (vp->dovi_lut_gem_obj)
+		rockchip_gem_free_object(&vp->dovi_lut_gem_obj->base);
+	vp->dovi_lut_gem_obj = NULL;
+	vp->dovi_hdr_mode = false;
+	vp->dovi_hdr_en = false;
+	vp->dovi_hdr_in = false;
+
+	/**
+	 * The burr of the vsync signal maybe lead to core1 work abnormally,
+	 * so add aclk reset when exit from dovi mode.
+	 */
+	vop2_clk_reset(vop2->axi_rst);
+
+	drm_info(vop2, "vp%d dovi disabled\n", vp->id);
+}
+
+static u32 vop2_read_dovi_metadata_copy_finish(struct vop2_dovi_core *dovi_core)
+{
+	struct vop2 *vop2 = dovi_core->vop2;
+
+	return VOP_MODULE_GET(vop2, dovi_core, metadata_copy_finish);
+}
+
+static void vop2_wait_for_dovi_metadata_copy_finish(struct vop2_dovi_core *dovi_core)
+{
+	struct vop2 *vop2 = dovi_core->vop2;
+	bool finish;
+	int ret;
+
+	ret = readx_poll_timeout_atomic(vop2_read_dovi_metadata_copy_finish,
+					dovi_core, finish, finish == true, 0, 10 * 1000);
+	if (ret)
+		DRM_DEV_DEBUG(vop2->dev, "Wait dovi%d metadata copy finish timeout: 0x%x\n",
+			      dovi_core->id, vop2_readl(vop2, dovi_core->regs->metadata_copy_finish.offset));
+}
+
+
+static u32 vop2_read_dovi_core_enable(struct vop2_dovi_core *dovi_core)
+{
+	struct vop2 *vop2 = dovi_core->vop2;
+
+	return VOP_MODULE_GET(vop2, dovi_core, enable);
+}
+
+static void vop2_wait_for_dovi_core_enabled(struct vop2_dovi_core *dovi_core)
+{
+	struct vop2 *vop2 = dovi_core->vop2;
+	bool enable;
+	int ret;
+
+	ret = readx_poll_timeout_atomic(vop2_read_dovi_core_enable,
+					dovi_core, enable, enable == true, 0, 10 * 1000);
+	if (ret)
+		DRM_DEV_DEBUG(vop2->dev, "Wait dovi%d metadata copy finish timeout: 0x%x\n",
+			      dovi_core->id, vop2_readl(vop2, dovi_core->regs->metadata_copy_finish.offset));
+}
+
+static void vop2_load_dovi_coe_table(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct dovi_regs *dovi_reg_data;
+	struct hdr_extend *hdr_data;
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_dovi_core_data *dovi_core_data;
+	struct vop2_dovi_core *dovi_core;
+	u32 *dovi_lut_kvaddr;
+	u32 dovi_lut_mst;
+	int i = 0, j = 0;
+	u32 offset = vp->rockchip_crtc.frame_count % 2 ? 0 : VOP2_DOVI_TONE_SCA_AXI_TAB_SIZE;
+
+	if (!vop2_is_dovi_mode(vp))
+		return;
+
+	if (!vcstate->hdr_ext_data)
+		return;
+
+	hdr_data = (struct hdr_extend *)vcstate->hdr_ext_data->data;
+	dovi_reg_data = &hdr_data->dovi_data;
+	vcstate->eotf = vop2_hdr_get_eotf_by_output_mode(dovi_reg_data->output_mode);
+
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+
+		if (!vop2_check_dovi_core_enabled(dovi_core->id, dovi_reg_data->valid))
+			continue;
+
+		vop2_wait_for_dovi_core_enabled(dovi_core);
+		/*
+		 * The metadata_copy_finish maybe cleared by vop2_dovi_hanle_irqs,
+		 * but vop2_dovi_hanle_irqs is disabled now.
+		 */
+		vop2_wait_for_dovi_metadata_copy_finish(dovi_core);
+		VOP_MODULE_SET(vop2, dovi_core, metadata_copy_finish, 1);
+	}
+
+	dovi_lut_kvaddr = (u32 *)vp->dovi_lut_gem_obj->kvaddr + offset / 4;
+	memcpy(dovi_lut_kvaddr, &dovi_reg_data->core1_lut, VOP2_DOVI_CORE1_LUT_SIZE);
+	dovi_lut_kvaddr += VOP2_DOVI_CORE1_LUT_SIZE / 4;
+	memcpy(dovi_lut_kvaddr, &dovi_reg_data->core2_lut, VOP2_DOVI_CORE1_LUT_SIZE);
+
+	dovi_lut_mst = vp->dovi_lut_gem_obj->dma_addr + offset;
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+
+		if (!vop2_check_dovi_core_enabled(dovi_core->id, dovi_reg_data->valid))
+			continue;
+
+		if (dovi_core->id == 1)
+			VOP_MODULE_SET(vop2, dovi_core, lut_mst, dovi_lut_mst);
+
+		if (dovi_core->id == 2)
+			VOP_MODULE_SET(vop2, dovi_core, lut_mst, dovi_lut_mst + VOP2_DOVI_CORE1_LUT_SIZE);
+	}
+
+	VOP_CTRL_SET(vop2, lut_dma_en, 1);
+
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+
+		if (!vop2_check_dovi_core_enabled(dovi_core->id, dovi_reg_data->valid))
+			continue;
+
+		VOP_MODULE_SET(vop2, dovi_core, lut_update, 1);
+	}
+
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		u32 *core_data = NULL;
+		int size;
+		int offset;
+
+		dovi_core_data = &vop2_data->dovi->dovi_core_data[i];
+		dovi_core = &vop2->dovi_cores[i];
+
+		if (!vop2_check_dovi_core_enabled(dovi_core->id, dovi_reg_data->valid))
+			continue;
+
+		if (dovi_core->id == 1) {
+			core_data = (u32 *)&dovi_reg_data->core1;
+			offset = dovi_core_data->srange_offset_from_core >> 2;
+			size = DOVI_CORE1_SIZE - offset;
+		} else if (dovi_core->id == 2) {
+			core_data = (u32 *)&dovi_reg_data->core2;
+			offset = dovi_core_data->srange_offset_from_core >> 2;
+			size = DOVI_CORE2_SIZE - offset;
+			size -= 2; /* core2 last 2 word is reserved */
+		} else if (dovi_core->id == 3) {
+			core_data = (u32 *)&dovi_reg_data->core3;
+			offset = dovi_core_data->srange_offset_from_core >> 2;
+			size = DOVI_CORE3_SIZE - offset;
+		}
+
+		if (!core_data)
+			continue;
+
+		VOP_MODULE_SET(vop2, dovi_core, metadata_program_st, 1);
+		vop2_writel(vop2, dovi_core_data->ctrl_offset, core_data[1]);
+		/* write regs start from SRANGE_REGISTER */
+		core_data += offset;
+		for (j = 0; j < size; j++)
+			vop2_writel(vop2, dovi_core_data->srange_offset + (j << 2), *(core_data++));
+		VOP_MODULE_SET(vop2, dovi_core, metadata_program_end, 1);
+
+		if (dovi_core->id == 2) {
+			if (dovi_reg_data->input_mode != HDR_DOVI)
+				VOP_MODULE_SET(vop2, dovi_core, dly_en, 1);
+			else
+				VOP_MODULE_SET(vop2, dovi_core, dly_en, 0);
+		}
+	}
+}
+
+static void vop2_dovi_mode_config(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	struct drm_display_mode *adjusted_mode = &crtc->state->adjusted_mode;
+	u16 hsync_len = (adjusted_mode->crtc_hsync_end - adjusted_mode->crtc_hsync_start) >> 1;
+	u16 hdisplay = (adjusted_mode->crtc_hdisplay) >> 1;
+	u16 hact_st = (adjusted_mode->crtc_htotal - adjusted_mode->crtc_hsync_start) >> 1;
+	u16 hact_end = hact_st + hdisplay;
+	u16 hfp = (adjusted_mode->crtc_hsync_start - adjusted_mode->crtc_hdisplay) >> 1;
+	u16 htotal;
+
+	u16 vdisplay = adjusted_mode->crtc_vdisplay;
+	u16 vtotal = adjusted_mode->crtc_vtotal;
+	u16 vsync_len = adjusted_mode->crtc_vsync_end - adjusted_mode->crtc_vsync_start;
+	u16 vact_st = adjusted_mode->crtc_vtotal - adjusted_mode->crtc_vsync_start;
+	u16 vact_end = vact_st + vdisplay;
+	u32 val = 0;
+	int dovi_max_delay = vp->dovi_hdr_in ?
+			vop2_data->dovi->dovi_max_delay[0] : vop2_data->dovi->dovi_max_delay[1];
+
+	if (!vop2_is_dovi_mode(vp)) {
+		VOP_MODULE_SET(vop2, vp, dovi_pre_scan_en, 0);
+		return;
+	}
+
+	hact_end = hact_end + dovi_max_delay;
+	val = hact_st << 16 | hact_end;
+	VOP_MODULE_SET(vop2, vp, pre_scan_htiming1, val);
+
+	hfp = hfp >= 20 ? hfp : 20;
+	htotal = hact_end + hfp;
+	val = htotal << 16 | hsync_len;
+	VOP_MODULE_SET(vop2, vp, pre_scan_htiming, val);
+
+	val = vtotal << 16 | vsync_len;
+	VOP_MODULE_SET(vop2, vp, pre_scan_htiming2, val);
+
+	val = vact_st << 16 | vact_end;
+	VOP_MODULE_SET(vop2, vp, pre_scan_htiming3, val);
+
+	VOP_MODULE_SET(vop2, vp, dovi_pre_scan_en, 1);
+}
+
 static void vop2_disable(struct drm_crtc *crtc)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
 
 	clk_disable_unprepare(vp->dclk);
+	if (vp->dclk_switch_enabled) {
+		vp->dclk_switch_enabled = false;
+		clk_disable_unprepare(vp->dclk_switch);
+	}
 
 	if (--vop2->enable_count > 0)
 		return;
+
+	/* Disable axi irq when all vp is disabled */
+	vop2_axi_disable_irqs(vop2);
 
 	if (vop2->is_iommu_enabled) {
 		/*
@@ -4550,9 +5470,23 @@ static void vop2_disable(struct drm_crtc *crtc)
 			vop2_set_aclk_rate(crtc, ROCKCHIP_VOP_ACLK_RESET_MODE, NULL);
 		rockchip_drm_dma_detach_device(vop2->drm_dev, vop2->dev);
 		vop2->is_iommu_enabled = false;
+		vop2->iommu_fault_in_progress = false;
+		/*
+		 * Reset fault handler rate limit state, so that we can
+		 * immediately report the error event again if an error occurs
+		 * shortly after the recovery(Disable then enable) process done.
+		 */
+		rockchip_drm_reset_iommu_fault_handler_rate_limit();
+		vop2_reset_post_buf_empty_handler_rate_limit(vop2);
 	}
 	if (vop2->version == VOP_VERSION_RK3588 || vop2->version == VOP_VERSION_RK3576)
 		vop2_power_off_all_pd(vop2);
+
+	/*
+	 * Reset AXI to get a clean state, which is conducive to recovering
+	 * from exceptions when enable at next time(such as iommu page fault)
+	 */
+	vop2_clk_reset(vop2->axi_rst);
 
 	vop2->is_enabled = false;
 	pm_runtime_put_sync(vop2->dev);
@@ -4821,6 +5755,9 @@ static int vop2_clk_set_parent_extend(struct vop2_video_port *vp,
 			struct clk_hw *p_hw;
 			const char *name;
 
+			if (!vop2->extend_phy_pll_shared_mode)
+				return 0;
+
 			hw = __clk_get_hw(vp->dclk_parent);
 			if (!hw)
 				return -EINVAL;
@@ -4862,25 +5799,54 @@ static int vop2_clk_set_parent_extend(struct vop2_video_port *vp,
 	return 0;
 }
 
-static void vop2_crtc_atomic_enter_psr(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
+static void vop2_crtc_wins_switch_for_psr(struct drm_crtc *crtc, bool enable)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
 	struct vop2_win *win;
-	unsigned long win_mask = vp->enabled_win_mask;
-	int phys_id;
+	struct vop2_win *sub_win;
+	unsigned long enabled_win_mask = vp->enabled_win_mask;
+	u32 phys_id;
+	int i = 0;
 
-	for_each_set_bit(phys_id, &win_mask, ROCKCHIP_MAX_LAYER) {
+	for_each_set_bit(phys_id, &enabled_win_mask, ROCKCHIP_MAX_LAYER) {
 		win = vop2_find_win_by_phys_id(vop2, phys_id);
-		VOP_WIN_SET(vop2, win, enable, 0);
+		VOP_WIN_SET(vop2, win, enable, enable);
+		if (win->feature & WIN_FEATURE_CLUSTER_MAIN) {
+			if (win->two_win_mode) {
+				for (i = 0; i < vop2->registered_num_wins; i++) {
+					sub_win = &vop2->win[i];
 
-		if (win->feature & WIN_FEATURE_CLUSTER_MAIN)
-			VOP_CLUSTER_SET(vop2, win, enable, 0);
+					if ((sub_win->phys_id == win->phys_id) &&
+					    (sub_win->feature & WIN_FEATURE_CLUSTER_SUB))
+						VOP_WIN_SET(vop2, sub_win, enable, enable);
+				}
+			}
+			VOP_CLUSTER_SET(vop2, win, enable, enable);
+		}
 	}
 
 	vop2_cfg_done(crtc);
 	vop2_wait_for_fs_by_done_bit_status(vp);
-	drm_crtc_vblank_off(crtc);
+}
+
+static void vop2_crtc_atomic_enter_psr(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+
+	/*
+	 * For mcu interface, if mcu_hold_mode is enabled, the wins will stop
+	 * accessing DDR and the interface will also stop output.
+	 *
+	 * In addition, the regs operations related to disabling wins will not
+	 * take effect when the mcu_hold_mode is enabled.
+	 */
+	if (vp->mcu_timing.mcu_pix_total)
+		VOP_MODULE_SET(vop2, vp, mcu_hold_mode, 1);
+	else
+		vop2_crtc_wins_switch_for_psr(crtc, false);
+
 	if (hweight8(vop2->active_vp_mask) == 1) {
 		u32 adjust_aclk_rate = 0;
 		u32 htotal = (VOP_MODULE_GET(vop2, vp, htotal_pw) >> 16) & 0xffff;
@@ -4906,32 +5872,41 @@ static void vop2_crtc_atomic_exit_psr(struct drm_crtc *crtc, struct drm_crtc_sta
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
-	u32 phys_id;
-	struct vop2_win *win;
-	unsigned long enabled_win_mask = vp->enabled_win_mask;
 
-	drm_crtc_vblank_on(crtc);
 	if (vop2->aclk_rate_reset)
 		clk_set_rate(vop2->aclk, vop2->aclk_current_freq);
 	vop2->aclk_rate_reset = false;
 
-	for_each_set_bit(phys_id, &enabled_win_mask, ROCKCHIP_MAX_LAYER) {
-		win = vop2_find_win_by_phys_id(vop2, phys_id);
-		VOP_WIN_SET(vop2, win, enable, 1);
-		if (win->feature & WIN_FEATURE_CLUSTER_MAIN)
-			VOP_CLUSTER_SET(vop2, win, enable, 1);
-	}
+	/*
+	 * For mcu interface, if mcu_hold_mode is disabled, the wins will
+	 * resume accessing DDR and the interface will also return to work.
+	 */
+	if (vp->mcu_timing.mcu_pix_total)
+		VOP_MODULE_SET(vop2, vp, mcu_hold_mode, 0);
+	else
+		vop2_crtc_wins_switch_for_psr(crtc, true);
+}
 
-	vop2_cfg_done(crtc);
-	vop2_wait_for_fs_by_done_bit_status(vp);
+static void vop2_crtc_disable_irqs(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
+	const struct vop_intr *intr = vp_data->intr;
+	uint32_t irqs = POST_BUF_EMPTY_INTR | FS_FIELD_INTR | LINE_FLAG_INTR | LINE_FLAG1_INTR;
+
+	VOP_INTR_SET_TYPE(vop2, intr, clear, irqs, 1);
+	VOP_INTR_SET_TYPE(vop2, intr, enable, irqs, 0);
 }
 
 static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
 				     struct drm_atomic_state *state)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct drm_crtc_state *new_cstate = drm_atomic_get_new_crtc_state(state, crtc);
 	struct drm_crtc_state *old_cstate = drm_atomic_get_old_crtc_state(state, crtc);
-	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(new_cstate);
 	struct vop2 *vop2 = vp->vop2;
 	const struct vop2_video_port_data *vp_data = &vop2->data->vp[vp->id];
 	struct vop2_video_port *splice_vp = &vop2->vps[vp_data->splice_vp_id];
@@ -4979,6 +5954,7 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	if (vp_data->feature & VOP_FEATURE_VIVID_HDR)
 		VOP_MODULE_SET(vop2, vp, hdr_lut_update_en, 0);
+	vop2_dovi_pre_disable(crtc);
 	vop2_disable_all_planes_for_crtc(crtc);
 
 	if (vop2->dscs[vcstate->dsc_id].enabled &&
@@ -4987,12 +5963,14 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
 		if (dual_channel) {
 			vop2_power_domain_put(vop2->dscs[0].pd);
 			vop2_power_domain_put(vop2->dscs[1].pd);
+			vop2_wait_power_domain_off(vop2->dscs[0].pd);
+			vop2_wait_power_domain_off(vop2->dscs[1].pd);
 			vop2->dscs[0].pd->vp_mask = 0;
 			vop2->dscs[1].pd->vp_mask = 0;
 			vop2->dscs[0].attach_vp_id = -1;
 			vop2->dscs[1].attach_vp_id = -1;
 		} else {
-			vop2_power_domain_put(vop2->dscs[vcstate->dsc_id].pd);
+			vop2_power_domain_put_sync(vop2->dscs[vcstate->dsc_id].pd);
 			vop2->dscs[vcstate->dsc_id].pd->vp_mask = 0;
 			vop2->dscs[vcstate->dsc_id].attach_vp_id = -1;
 		}
@@ -5066,15 +6044,23 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	vop2_dsp_hold_valid_irq_disable(crtc);
 
+	vop2_dovi_post_disable(crtc);
+	vop2_crtc_disable_irqs(crtc);
 	vop2_disable(crtc);
 
 	vop2->active_vp_mask &= ~BIT(vp->id);
 	if (vcstate->splice_mode)
 		vop2->active_vp_mask &= ~BIT(splice_vp->id);
+	vop2->active_display_mask &= ~BIT(vp->id);
 	vcstate->splice_mode = false;
 	vcstate->output_flags = 0;
+	vcstate->output_type = 0;
+	vcstate->hdmi_vrr.m_const = 0;
+	vcstate->hdmi_vrr.next_tfr_val = 0;
+	vcstate->hdmi_vrr.refresh_rate_ready_to_change = false;
 	vp->splice_mode_right = false;
 	vp->loader_protect = false;
+	vp->enabled_win_mask = 0;
 	splice_vp->splice_mode_right = false;
 	memset(&vp->active_tv_state, 0, sizeof(vp->active_tv_state));
 	vop2_unlock(vop2);
@@ -5102,6 +6088,8 @@ static int vop2_cluster_two_win_mode_check(struct drm_plane_state *pstate)
 	struct vop2_win *main_win = vop2_find_win_by_phys_id(vop2, win->phys_id);
 	struct drm_plane_state *main_pstate;
 	int actual_w = drm_rect_width(&pstate->src) >> 16;
+	struct drm_framebuffer *fb = pstate->fb;
+	u8 block_w = IS_ROCKCHIP_RFBC_MOD(fb->modifier) ? 64 : fb->modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 ? 32 : 16;
 	int xoffset;
 
 	if (pstate->fb->modifier == DRM_FORMAT_MOD_LINEAR)
@@ -5136,9 +6124,9 @@ static int vop2_cluster_two_win_mode_check(struct drm_plane_state *pstate)
 		xoffset = main_pstate->src.x1 >> 16;
 	actual_w = drm_rect_width(&main_pstate->src) >> 16;
 
-	if ((actual_w + xoffset % 16) > 2048) {
-		DRM_ERROR("%s act_w(%d) + xoffset(%d) / 16  << 2048 in two win mode\n",
-				  main_win->name, actual_w, xoffset);
+	if ((actual_w + xoffset % block_w) > 2048) {
+		DRM_ERROR("%s act_w(%d) + xoffset(%d) %% %d > 2048 in two win mode\n",
+				  main_win->name, actual_w, xoffset, block_w);
 		return -EINVAL;
 	}
 
@@ -5225,7 +6213,7 @@ static int vop2_linear_yuv_format_check(struct drm_plane *plane, struct drm_plan
 	struct vop2_win *win = to_vop2_win(plane);
 	struct drm_framebuffer *fb = state->fb;
 	struct drm_rect *src = &vpstate->src;
-	u32 val = 0;
+	u32 val = 0, src_h = 0;
 
 	if (vpstate->afbc_en || vpstate->tiled_en || !fb->format->is_yuv)
 		return 0;
@@ -5243,6 +6231,16 @@ static int vop2_linear_yuv_format_check(struct drm_plane *plane, struct drm_plan
 			src->y1 = ALIGN(val, 2) << 16;
 			DRM_WARN("VP%d %s src y offset[%d] must aligned as 2 pixel at NV12 fmt, and adjust to: %d\n", vp->id, win->name, val, src->y1 >> 16);
 		}
+		if (vp->vop2->version == VOP_VERSION_RK3528 ||
+		    vp->vop2->version == VOP_VERSION_RK3562 ||
+		    vp->vop2->version == VOP_VERSION_RK3576) {
+			src_h = drm_rect_height(src) >> 16;
+			if (src_h % 2) {
+				src->y2 = src->y1 + (ALIGN_DOWN(src_h, 2) << 16);
+				DRM_WARN("VP%d %s src_h[%d] must aligned as 2 line at NV12/NV21 fmt, and adjust to: %d\n", vp->id, win->name, src_h, drm_rect_height(src) >> 16);
+			}
+		}
+
 		break;
 	case DRM_FORMAT_NV15:
 		val = src->y1 >> 16;
@@ -5266,6 +6264,16 @@ static int vop2_linear_yuv_format_check(struct drm_plane *plane, struct drm_plan
 				DRM_WARN("VP%d %s src x offset[%d] must aligned as 4 pixel at NV15 fmt, and adjust to: %d\n", vp->id, win->name, val, src->x1 >> 16);
 			}
 		}
+		if (vp->vop2->version == VOP_VERSION_RK3528 ||
+		    vp->vop2->version == VOP_VERSION_RK3562 ||
+		    vp->vop2->version == VOP_VERSION_RK3576) {
+			src_h = drm_rect_height(src) >> 16;
+			if (src_h % 2) {
+				src->y2 = src->y1 + (ALIGN_DOWN(src_h, 2) << 16);
+				DRM_WARN("VP%d %s src_h[%d] must aligned as 2 line at NV15/NV51 fmt, and adjust to: %d\n", vp->id, win->name, src_h, drm_rect_height(src) >> 16);
+			}
+		}
+
 		break;
 	case DRM_FORMAT_NV16:
 	case DRM_FORMAT_NV61:
@@ -5461,7 +6469,10 @@ static int vop2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_st
 	vpstate->zpos = pstate->zpos;
 	vpstate->global_alpha = pstate->alpha >> 8;
 	vpstate->blend_mode = pstate->pixel_blend_mode;
-	vpstate->format = vop2_convert_format(fb->format->format);
+	if (vop2_cluster_window(win))
+		vpstate->format = vop2_convert_cluster_format(fb->format->format);
+	else
+		vpstate->format = vop2_convert_format(fb->format->format);
 	if (vpstate->format < 0)
 		return vpstate->format;
 
@@ -5573,10 +6584,12 @@ static int vop2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_st
 		int hsub = fb->format->hsub;
 		int vsub = fb->format->vsub;
 
-		if (fb->format->char_per_block[0] == 0)
+		if (fb->format->char_per_block[0] == 0) {
 			offset = ALIGN_DOWN(src->x1 >> 16, tile_size) * fb->format->cpp[1] / hsub * tile_size;
-		else
-			offset = drm_format_info_min_pitch(fb->format, 1, ALIGN_DOWN(src->x1 >> 16, tile_size)) * tile_size / hsub;
+		} else {
+			offset = drm_format_info_min_pitch(fb->format, 1, ALIGN_DOWN(src->x1 >> 16, tile_size)) * tile_size;
+			offset /= hsub;
+		}
 
 		if (vpstate->tiled_en)
 			offset /= vsub;
@@ -5614,11 +6627,7 @@ static void vop2_plane_atomic_disable(struct drm_plane *plane, struct drm_atomic
 	struct drm_crtc *crtc;
 	struct vop2_video_port *vp;
 
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	struct vop2_plane_state *vpstate = to_vop2_plane_state(plane->state);
-#endif
-
-	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_PLANE, "%s disable %s\n",
+	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_PLANE, "%s disable %s",
 			 win->name, current->comm);
 
 	if (state)
@@ -5642,12 +6651,37 @@ static void vop2_plane_atomic_disable(struct drm_plane *plane, struct drm_atomic
 		vp->enabled_win_mask &= ~BIT(win->splice_win->phys_id);
 	}
 
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	kfree(vpstate->planlist);
-	vpstate->planlist = NULL;
-#endif
-
 	spin_unlock(&vop2->reg_lock);
+}
+
+/*
+ * The background value is 10 bit, convert from 8 bit to 10 bit here,
+ * and the bit[31] is bg_en control bit.
+ */
+static void vop2_plane_setup_background(struct drm_plane *plane)
+{
+	struct drm_plane_state *pstate = plane->state;
+	struct vop2_plane_state *vpstate = to_vop2_plane_state(pstate);
+	struct vop2_win *win = to_vop2_win(plane);
+	struct vop2 *vop2 = win->vop2;
+	uint32_t r, g, b, bg_val;
+
+	if (win->regs->background.mask == 0)
+		return;
+
+	if (vpstate->background == 0) {
+		VOP_WIN_SET(vop2, win, background, 0);
+
+		return;
+	}
+
+	r = (vpstate->background & 0xff0000) >> 16;
+	g = (vpstate->background & 0xff00) >> 8;
+	b = (vpstate->background & 0xff);
+
+	bg_val = BIT(31) | (r << 20) | (g << 10) | b;
+
+	VOP_WIN_SET(vop2, win, background, bg_val);
 }
 
 /*
@@ -5799,20 +6833,6 @@ static void rk3588_vop2_win_cfg_axi(struct vop2_win *win)
 		VOP_WIN_SET(vop2, win, axi_id, win->axi_id);
 	VOP_WIN_SET(vop2, win, axi_yrgb_id, win->axi_yrgb_id);
 	VOP_WIN_SET(vop2, win, axi_uv_id, win->axi_uv_id);
-}
-
-static const char *modifier_to_string(uint64_t modifier)
-{
-	switch (modifier) {
-	case DRM_FORMAT_MOD_ROCKCHIP_TILED(ROCKCHIP_TILED_BLOCK_SIZE_8x8):
-		return "[TILE_8x8]";
-	case DRM_FORMAT_MOD_ROCKCHIP_TILED(ROCKCHIP_TILED_BLOCK_SIZE_4x4_MODE0):
-		return "[TILE_4x4_M0]";
-	case DRM_FORMAT_MOD_ROCKCHIP_TILED(ROCKCHIP_TILED_BLOCK_SIZE_4x4_MODE1):
-		return "[TILE_4x4_M1]";
-	default:
-		return drm_is_afbc(modifier) ? "[AFBC]" : IS_ROCKCHIP_RFBC_MOD(modifier) ? "[RFBC]" : "";
-	}
 }
 
 static void vop3_dci_config(struct vop2_win *win, struct vop2_plane_state *vpstate)
@@ -6048,7 +7068,10 @@ static void vop2_win_atomic_update(struct vop2_win *win, struct drm_rect *src, s
 		else
 			format = vop2_convert_tiled_format(fb->format->format);
 	} else {
-		format = vop2_convert_format(fb->format->format);
+		if (vop2_cluster_window(win))
+			format = vop2_convert_cluster_format(fb->format->format);
+		else
+			format = vop2_convert_format(fb->format->format);
 	}
 
 	vop2_setup_csc_mode(vp, vpstate);
@@ -6059,13 +7082,13 @@ static void vop2_win_atomic_update(struct vop2_win *win, struct drm_rect *src, s
 
 	vop2_win_enable(win);
 	spin_lock(&vop2->reg_lock);
-	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_PLANE,
-			 "vp%d update %s[%dx%d@(%d, %d)->%dx%d@(%d, %d)] zpos[%d] fmt[%p4cc%s] addr[%pad] fb_size[0x%zx] by %s\n",
-			 vp->id, win->name,
-			 actual_w, actual_h, src->x1 >> 16, src->y1 >> 16,
-			 dsp_w, dsp_h, dsp_stx, dsp_sty, vpstate->zpos,
-			 &fb->format->format, modifier_to_string(fb->modifier),
-			 &vpstate->yrgb_mst, vpstate->fb_size, current->comm);
+	rockchip_drm_dbg_thread_info(vop2->dev, VOP_DEBUG_PLANE,
+				     "vp%d update %s[%dx%d@(%d, %d)->%dx%d@(%d, %d)] zpos[%d] fmt[%p4cc%s] addr[%pad] fb_size[0x%zx]",
+				     vp->id, win->name,
+				     actual_w, actual_h, src->x1 >> 16, src->y1 >> 16,
+				     dsp_w, dsp_h, dsp_stx, dsp_sty, vpstate->zpos,
+				     &fb->format->format, rockchip_drm_modifier_to_string(fb->modifier),
+				     &vpstate->yrgb_mst, vpstate->fb_size);
 
 	if (vop2->version != VOP_VERSION_RK3568)
 		rk3588_vop2_win_cfg_axi(win);
@@ -6164,8 +7187,13 @@ static void vop2_win_atomic_update(struct vop2_win *win, struct drm_rect *src, s
 	/* rk3588 should set half_blocK_en to 1 in line and tile mode */
 	VOP_AFBC_SET(vop2, win, half_block_en, afbc_half_block_en);
 
-	if (!win->parent && win->feature & WIN_FEATURE_MULTI_AREA)
-		VOP_CTRL_SET(vop2, win_alpha_map[win->phys_id], 0x8000ff00);
+	if (win->alpha_map_prop) {
+		u32 alpha_map_en = vpstate->alpha_map ? true : false;
+		u32 alpha_map_val = vpstate->alpha_map & 0xffff;
+
+		VOP_WIN_SET(vop2, win, alpha_map_en, alpha_map_en);
+		VOP_WIN_SET(vop2, win, alpha_map_val, alpha_map_val);
+	}
 
 	VOP_WIN_SET(vop2, win, yrgb_mst, yrgb_mst);
 
@@ -6236,6 +7264,7 @@ static void vop2_win_atomic_update(struct vop2_win *win, struct drm_rect *src, s
 		VOP_WIN_SET(vop2, win, yrgb_vir, stride);
 
 	vop2_setup_scale(vop2, win, actual_w, actual_h, dsp_w, dsp_h, pstate);
+	vop2_plane_setup_background(&win->base);
 	vop2_plane_setup_color_key(&win->base);
 	VOP_WIN_SET(vop2, win, act_info, act_info);
 	VOP_WIN_SET(vop2, win, dsp_info, dsp_info);
@@ -6261,6 +7290,8 @@ static void vop2_win_atomic_update(struct vop2_win *win, struct drm_rect *src, s
 		VOP_CLUSTER_SET(vop2, win, frm_reset_en, 1);
 		VOP_CLUSTER_SET(vop2, win, dma_stride_4k_disable, 1);
 	}
+	if (!vop2_cluster_sub_window(win) && !vop2_multi_area_sub_window(win))
+		vp->win_cfg_done_bits |= BIT(win->reg_done_bit);
 	spin_unlock(&vop2->reg_lock);
 }
 
@@ -6280,29 +7311,6 @@ static void vop2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
 	/* right part in splice mode */
 	struct drm_rect right_wsrc;
 	struct drm_rect right_wdst;
-
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	struct drm_rect *psrc = &vpstate->src;
-	bool AFBC_flag = false;
-	struct vop_dump_list *planlist;
-	unsigned long num_pages;
-	struct page **pages;
-	struct drm_gem_object *obj;
-	struct rockchip_gem_object *rk_obj;
-
-	num_pages = 0;
-	pages = NULL;
-	obj = fb->obj[0];
-	rk_obj = to_rockchip_obj(obj);
-	if (rk_obj) {
-		num_pages = rk_obj->num_pages;
-		pages = rk_obj->pages;
-	}
-	if (rockchip_afbc(plane, fb->modifier))
-		AFBC_flag = true;
-	else
-		AFBC_flag = false;
-#endif
 
 	/*
 	 * can't update plane when vop2 is disabled.
@@ -6332,17 +7340,17 @@ static void vop2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
 	}
 
 	if (vcstate->splice_mode) {
-		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_PLANE,
-				 "vp%d update %s[%dx%d@(%d, %d)->%dx%d@(%d, %d)] zpos[%d] fmt[%p4cc%s] addr[%pad] fb_size[0x%zx] by %s\n",
-				 vp->id, win->name,
-				 drm_rect_width(&vpstate->src) >> 16,
-				 drm_rect_height(&vpstate->src) >> 16,
-				 vpstate->src.x1 >> 16, vpstate->src.y1 >> 16,
-				 drm_rect_width(&vpstate->dest), drm_rect_height(&vpstate->dest),
-				 vpstate->dest.x1, vpstate->dest.y1, vpstate->zpos,
-				 &fb->format->format,
-				 modifier_to_string(fb->modifier), &vpstate->yrgb_mst,
-				 vpstate->fb_size, current->comm);
+		rockchip_drm_dbg_thread_info(vop2->dev, VOP_DEBUG_PLANE,
+					     "vp%d update %s[%dx%d@(%d, %d)->%dx%d@(%d, %d)] zpos[%d] fmt[%p4cc%s] addr[%pad] fb_size[0x%zx]",
+					     vp->id, win->name,
+					     drm_rect_width(&vpstate->src) >> 16,
+					     drm_rect_height(&vpstate->src) >> 16,
+					     vpstate->src.x1 >> 16, vpstate->src.y1 >> 16,
+					     drm_rect_width(&vpstate->dest), drm_rect_height(&vpstate->dest),
+					     vpstate->dest.x1, vpstate->dest.y1, vpstate->zpos,
+					     &fb->format->format,
+					     rockchip_drm_modifier_to_string(fb->modifier), &vpstate->yrgb_mst,
+					     vpstate->fb_size);
 
 		vop2_calc_drm_rect_for_splice(vpstate, &wsrc, &wdst, &right_wsrc, &right_wdst);
 		splice_win = win->splice_win;
@@ -6353,36 +7361,6 @@ static void vop2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
 	}
 
 	vop2_win_atomic_update(win, &wsrc, &wdst, pstate);
-
-	vop2->is_iommu_needed = true;
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	kfree(vpstate->planlist);
-	vpstate->planlist = NULL;
-
-	planlist = kmalloc(sizeof(*planlist), GFP_KERNEL);
-	if (planlist) {
-		planlist->dump_info.AFBC_flag = AFBC_flag;
-		planlist->dump_info.area_id = win->area_id;
-		planlist->dump_info.win_id = win->win_id;
-		planlist->dump_info.yuv_format = fb->format->is_yuv;
-		planlist->dump_info.num_pages = num_pages;
-		planlist->dump_info.pages = pages;
-		planlist->dump_info.offset = vpstate->offset;
-		planlist->dump_info.pitches = fb->pitches[0];
-		planlist->dump_info.height = drm_rect_height(psrc) >> 16;
-		planlist->dump_info.format = fb->format;
-		list_add_tail(&planlist->entry, &vp->rockchip_crtc.vop_dump_list_head);
-		vpstate->planlist = planlist;
-	} else {
-		DRM_ERROR("can't alloc a node of planlist %p\n", planlist);
-		return;
-	}
-	if (vp->rockchip_crtc.vop_dump_status == DUMP_KEEP ||
-	    vp->rockchip_crtc.vop_dump_times > 0) {
-		rockchip_drm_dump_plane_buffer(&planlist->dump_info, vp->rockchip_crtc.frame_count);
-		vp->rockchip_crtc.vop_dump_times--;
-	}
-#endif
 }
 
 static const struct drm_plane_helper_funcs vop2_plane_helper_funcs = {
@@ -6532,6 +7510,7 @@ static void vop2_atomic_plane_reset(struct drm_plane *plane)
 
 	__drm_atomic_helper_plane_reset(plane, &vpstate->base);
 	vpstate->base.zpos = win->zpos;
+	vpstate->alpha_map = 0x8000ff00;
 }
 
 static struct drm_plane_state *vop2_atomic_plane_duplicate_state(struct drm_plane *plane)
@@ -6624,8 +7603,18 @@ static int vop2_atomic_plane_set_property(struct drm_plane *plane,
 		return 0;
 	}
 
+	if (property == private->bg_prop) {
+		vpstate->background = val;
+		return 0;
+	}
+
 	if (property == win->color_key_prop) {
 		vpstate->color_key = val;
+		return 0;
+	}
+
+	if (property == win->alpha_map_prop) {
+		vpstate->alpha_map = val;
 		return 0;
 	}
 
@@ -6636,6 +7625,11 @@ static int vop2_atomic_plane_set_property(struct drm_plane *plane,
 								sizeof(struct dci_data), -1,
 								&replaced);
 		return ret;
+	}
+
+	if (property == private->dovi_input_type_prop) {
+		vpstate->dovi_input_type = val;
+		return 0;
 	}
 
 	DRM_ERROR("failed to set vop2 plane property id:%d, name:%s\n",
@@ -6675,13 +7669,28 @@ static int vop2_atomic_plane_get_property(struct drm_plane *plane,
 		}
 	}
 
+	if (property == private->bg_prop) {
+		*val = vpstate->background;
+		return 0;
+	}
+
 	if (property == win->color_key_prop) {
 		*val = vpstate->color_key;
 		return 0;
 	}
 
+	if (property == win->alpha_map_prop) {
+		*val = vpstate->alpha_map;
+		return 0;
+	}
+
 	if (property == win->dci_data_prop) {
 		*val = vpstate->dci_data ? vpstate->dci_data->base.id : 0;
+		return 0;
+	}
+
+	if (property == private->dovi_input_type_prop) {
+		*val = vpstate->dovi_input_type;
 		return 0;
 	}
 
@@ -7003,9 +8012,9 @@ static int vop2_crtc_get_inital_acm_info(struct drm_crtc *crtc)
 	u32 value;
 	int i;
 
-	value = readl(vop2->acm_regs + RK3528_ACM_CTRL);
+	value = readl(vop2->acm_res.regs + RK3528_ACM_CTRL);
 	acm->acm_enable = value & 0x1;
-	value = readl(vop2->acm_regs + RK3528_ACM_DELTA_RANGE);
+	value = readl(vop2->acm_res.regs + RK3528_ACM_DELTA_RANGE);
 	acm->y_gain = value & 0x3ff;
 	acm->h_gain = (value >> 10) & 0x3ff;
 	acm->s_gain = (value >> 20) & 0x3ff;
@@ -7014,7 +8023,7 @@ static int vop2_crtc_get_inital_acm_info(struct drm_crtc *crtc)
 	lut_h = &acm->gain_lut_hy[ACM_GAIN_LUT_HY_LENGTH];
 	lut_s = &acm->gain_lut_hy[ACM_GAIN_LUT_HY_LENGTH * 2];
 	for (i = 0; i < ACM_GAIN_LUT_HY_LENGTH; i++) {
-		value = readl(vop2->acm_regs + RK3528_ACM_YHS_DEL_HY_SEG0 + (i << 2));
+		value = readl(vop2->acm_res.regs + RK3528_ACM_YHS_DEL_HY_SEG0 + (i << 2));
 		lut_y[i] = value & 0xff;
 		lut_h[i] = (value >> 8) & 0xff;
 		lut_s[i] = (value >> 16) & 0xff;
@@ -7024,7 +8033,7 @@ static int vop2_crtc_get_inital_acm_info(struct drm_crtc *crtc)
 	lut_h = &acm->gain_lut_hs[ACM_GAIN_LUT_HS_LENGTH];
 	lut_s = &acm->gain_lut_hs[ACM_GAIN_LUT_HS_LENGTH * 2];
 	for (i = 0; i < ACM_GAIN_LUT_HS_LENGTH; i++) {
-		value = readl(vop2->acm_regs + RK3528_ACM_YHS_DEL_HS_SEG0 + (i << 2));
+		value = readl(vop2->acm_res.regs + RK3528_ACM_YHS_DEL_HS_SEG0 + (i << 2));
 		lut_y[i] = value & 0xff;
 		lut_h[i] = (value >> 8) & 0xff;
 		lut_s[i] = (value >> 16) & 0xff;
@@ -7034,7 +8043,7 @@ static int vop2_crtc_get_inital_acm_info(struct drm_crtc *crtc)
 	lut_h = &acm->delta_lut_h[ACM_DELTA_LUT_H_LENGTH];
 	lut_s = &acm->delta_lut_h[ACM_DELTA_LUT_H_LENGTH * 2];
 	for (i = 0; i < ACM_DELTA_LUT_H_LENGTH; i++) {
-		value = readl(vop2->acm_regs + RK3528_ACM_YHS_DEL_HGAIN_SEG0 + (i << 2));
+		value = readl(vop2->acm_res.regs + RK3528_ACM_YHS_DEL_HGAIN_SEG0 + (i << 2));
 		lut_y[i] = value & 0x3ff;
 		lut_h[i] = (value >> 12) & 0xff;
 		lut_s[i] = (value >> 20) & 0x3ff;
@@ -7046,7 +8055,7 @@ static int vop2_crtc_get_inital_acm_info(struct drm_crtc *crtc)
 static int vop2_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
-	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct rockchip_crtc_state *vcstate;
 	struct vop2 *vop2 = vp->vop2;
 	struct rockchip_drm_private *private = crtc->dev->dev_private;
 	const struct vop2_video_port_data *vp_data = &vop2->data->vp[vp->id];
@@ -7057,6 +8066,7 @@ static int vop2_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 	struct vop2_extend_pll *ext_pll;
 	struct clk *parent_clk;
 	const char *clk_name;
+	struct vop2_power_domain *pd;
 
 	if (on == vp->loader_protect)
 		return 0;
@@ -7064,18 +8074,25 @@ static int vop2_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 	if (on) {
 		vp->loader_protect = true;
 		vop2->active_vp_mask |= BIT(vp->id);
+		vop2->active_display_mask |= BIT(vp->id);
 		vop2_set_system_status(vop2, true);
 		vop2_initial(crtc);
 		if (crtc->primary) {
 			win = to_vop2_win(crtc->primary);
 			if (VOP_WIN_GET(vop2, win, enable)) {
-				if (win->pd) {
-					win->pd->ref_count++;
-					win->pd->vp_mask |= BIT(vp->id);
+				/* set enable in regbaks */
+				VOP_WIN_SET(vop2, win, enable, 1);
+				pd = win->pd;
+				while (pd) {
+					pd->ref_count++;
+					pd->vp_mask |= BIT(vp->id);
+					pd = pd->parent;
 				}
 
 				vp->enabled_win_mask |= BIT(win->phys_id);
 				crtc_state = drm_atomic_get_crtc_state(crtc->state->state, crtc);
+				vcstate = to_rockchip_crtc_state(crtc_state);
+				vp->output_if = vcstate->output_if;
 				mode = &crtc_state->adjusted_mode;
 				if (mode->hdisplay > VOP2_MAX_VP_OUTPUT_WIDTH)	{
 					vcstate->splice_mode = true;
@@ -7091,8 +8108,14 @@ static int vop2_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 
 					if (splice_win->pd &&
 					    VOP_WIN_GET(vop2, splice_win, enable)) {
-						splice_win->pd->ref_count++;
-						splice_win->pd->vp_mask |= BIT(splice_vp->id);
+						/* set enable in regbaks */
+						VOP_WIN_SET(vop2, splice_win, enable, 1);
+						pd = splice_win->pd;
+						while (pd) {
+							pd->ref_count++;
+							pd->vp_mask |= BIT(splice_vp->id);
+							pd = pd->parent;
+						}
 					}
 				}
 			}
@@ -7123,10 +8146,31 @@ static int vop2_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 			VOP_MODULE_SET(vop2, vp, cubic_lut_mst, cubic_lut_mst);
 		}
 	} else {
-		vop2_crtc_atomic_disable(crtc, NULL);
+		vop2_crtc_atomic_disable(crtc, crtc->state->state);
 	}
 
 	return 0;
+}
+
+static const char *hdr_to_string(int eotf)
+{
+	switch (eotf) {
+	case HDMI_EOTF_TRADITIONAL_GAMMA_HDR:
+		return "GAMMA HDR";
+	case HDMI_EOTF_SMPTE_ST2084:
+		return "HDR10";
+	case HDMI_EOTF_BT_2100_HLG:
+		return "HLG";
+	case HDMI_EOTF_HDR10PLUS:
+		return "HDR10PLUS";
+	case HDMI_EOTF_HDRVIVID:
+		return "HDRVIVID";
+	case HDMI_EOTF_DOVI:
+		return "DOVI";
+	case HDMI_EOTF_TRADITIONAL_GAMMA_SDR:
+	default:
+		return "SDR";
+	}
 }
 
 #define DEBUG_PRINT(args...) \
@@ -7160,13 +8204,12 @@ static int vop2_plane_info_dump(struct seq_file *s, struct drm_plane *plane)
 	DEBUG_PRINT("\twin_id: %d\n", win->win_id);
 
 	DEBUG_PRINT("\tformat: %p4cc%s pixel_blend_mode[%d] glb_alpha[0x%x]\n",
-		    &fb->format->format, modifier_to_string(fb->modifier),
+		    &fb->format->format, rockchip_drm_modifier_to_string(fb->modifier),
 		    pstate->pixel_blend_mode, vpstate->global_alpha);
 	DEBUG_PRINT("\tcolor: %s[%d] color-encoding[%s] color-range[%s]\n",
-		    vpstate->eotf ? "HDR" : "SDR", vpstate->eotf,
+		    hdr_to_string(vpstate->eotf), vpstate->eotf,
 		    rockchip_drm_get_color_encoding_name(pstate->color_encoding),
 		    rockchip_drm_get_color_range_name(pstate->color_range));
-
 	DEBUG_PRINT("\trotate: xmirror: %d ymirror: %d rotate_90: %d rotate_270: %d\n",
 		    vpstate->xmirror_en, vpstate->ymirror_en, vpstate->rotate_90_en,
 		    vpstate->rotate_270_en);
@@ -7207,19 +8250,81 @@ static void vop2_dump_connector_on_crtc(struct drm_crtc *crtc, struct seq_file *
 	drm_connector_list_iter_end(&conn_iter);
 }
 
+static int vop2_vrr_info_dump(struct drm_crtc *crtc, struct seq_file *s)
+{
+	struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	int current_pixel_clock;
+	int current_htotal, current_hfp;
+	int current_vtotal, current_vfp;
+
+	if (!vcstate->min_refresh_rate || !vcstate->max_refresh_rate)
+		return 0;
+
+	DEBUG_PRINT("    Variable refresh rate info:\n");
+	DEBUG_PRINT("\tMin refresh rate: %d\n", vcstate->min_refresh_rate);
+	DEBUG_PRINT("\tMax refresh rate: %d\n", vcstate->max_refresh_rate);
+
+	if (vcstate->request_refresh_rate < vcstate->min_refresh_rate ||
+	    vcstate->request_refresh_rate > vcstate->max_refresh_rate) {
+		DEBUG_PRINT("\tInvalid request rate:%d\n", vcstate->request_refresh_rate);
+		return -EINVAL;
+	}
+
+	DEBUG_PRINT("\tCurrent refresh rate: %d\n", vcstate->request_refresh_rate);
+
+	switch (vcstate->vrr_type) {
+	case ROCKCHIP_VRR_DCLK_MODE:
+		DEBUG_PRINT("\tType: DCLK\n");
+		current_pixel_clock = mode->crtc_clock * vcstate->request_refresh_rate /
+				      drm_mode_vrefresh(mode);
+		DEBUG_PRINT("\tCurrent pixel clock:%d\n", current_pixel_clock);
+		break;
+	case ROCKCHIP_VRR_HFP_MODE:
+		DEBUG_PRINT("\tType: HFP\n");
+		current_htotal = mode->htotal * drm_mode_vrefresh(mode) /
+				 vcstate->request_refresh_rate;
+		current_hfp = mode->hsync_start - mode->hdisplay + current_htotal - mode->htotal;
+		DEBUG_PRINT("\tCurrent hfp:%d\n", current_hfp);
+		break;
+	case ROCKCHIP_VRR_VFP_MODE:
+		DEBUG_PRINT("\tType: VFP\n");
+		current_vtotal = mode->vtotal * drm_mode_vrefresh(mode) /
+				 vcstate->request_refresh_rate;
+		current_vfp = mode->vsync_start - mode->vdisplay + current_vtotal - mode->vtotal;
+		DEBUG_PRINT("\tCurrent vfp:%d\n", current_vfp);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int vop2_crtc_debugfs_dump(struct drm_crtc *crtc, struct seq_file *s)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
 	struct drm_crtc_state *crtc_state = crtc->state;
 	struct drm_display_mode *mode = &crtc->state->adjusted_mode;
 	struct rockchip_crtc_state *state = to_rockchip_crtc_state(crtc->state);
 	bool interlaced = !!(mode->flags & DRM_MODE_FLAG_INTERLACE);
 	struct drm_plane *plane;
+	unsigned long aclk_rate;
 
 	DEBUG_PRINT("Video Port%d: %s\n", vp->id, crtc_state->active ? "ACTIVE" : "DISABLED");
 
 	if (!crtc_state->active)
 		return 0;
+
+	/*
+	 * clk_get_rate can't run in interrupt context,
+	 * for example, called from iommu fault handler
+	 */
+	if (!s)
+		aclk_rate = vop2->aclk_current_freq;
+	else
+		aclk_rate = clk_get_rate(vop2->aclk);
 
 	vop2_dump_connector_on_crtc(crtc, s);
 	DEBUG_PRINT("\tbus_format[%x]: %s\n", state->bus_format,
@@ -7227,14 +8332,15 @@ static int vop2_crtc_debugfs_dump(struct drm_crtc *crtc, struct seq_file *s)
 	DEBUG_PRINT("\toverlay_mode[%d] output_mode[%x] ",
 		    state->yuv_overlay, state->output_mode);
 	DEBUG_PRINT("%s[%d] color-encoding[%s] color-range[%s]\n",
-		    state->eotf ? "HDR" : "SDR", state->eotf,
+		    hdr_to_string(state->eotf), state->eotf,
 		    rockchip_drm_get_color_encoding_name(state->color_encoding),
 		    rockchip_drm_get_color_range_name(state->color_range));
 	DEBUG_PRINT("    Display mode: %dx%d%s%d\n",
 		    mode->hdisplay, mode->vdisplay, interlaced ? "i" : "p",
 		    drm_mode_vrefresh(mode));
-	DEBUG_PRINT("\tclk[%d] real_clk[%d] type[%x] flag[%x]\n",
-		    mode->clock, mode->crtc_clock, mode->type, mode->flags);
+	DEBUG_PRINT("\tdclk[%d kHz] real_dclk[%d kHz] aclk[%ld kHz] type[%x] flag[%x]\n",
+		    mode->clock, mode->crtc_clock, aclk_rate / 1000,
+		    mode->type, mode->flags);
 	DEBUG_PRINT("\tH: %d %d %d %d\n", mode->hdisplay, mode->hsync_start,
 		    mode->hsync_end, mode->htotal);
 	DEBUG_PRINT("\tV: %d %d %d %d\n", mode->vdisplay, mode->vsync_start,
@@ -7244,11 +8350,25 @@ static int vop2_crtc_debugfs_dump(struct drm_crtc *crtc, struct seq_file *s)
 	DEBUG_PRINT("\tFixed V: %d %d %d %d\n", mode->crtc_vdisplay, mode->crtc_vsync_start,
 		    mode->crtc_vsync_end, mode->crtc_vtotal);
 
+	vop2_vrr_info_dump(crtc, s);
+
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		vop2_plane_info_dump(s, plane);
 	}
 
 	return 0;
+}
+
+static struct vop2_resource *vop2_get_resource(struct vop2 *vop2,
+					       const struct vop_dump_regs *regs)
+{
+	if (!strcmp(regs->name, "ACM"))
+		return &vop2->acm_res;
+
+	if (!strcmp(regs->name, "SHARP"))
+		return &vop2->sharp_res;
+
+	return &vop2->base_res;
 }
 
 static void vop2_crtc_regs_dump(struct drm_crtc *crtc, struct seq_file *s)
@@ -7258,12 +8378,12 @@ static void vop2_crtc_regs_dump(struct drm_crtc *crtc, struct seq_file *s)
 	const struct vop2_data *vop2_data = vop2->data;
 	struct drm_crtc_state *cstate = crtc->state;
 	const struct vop_dump_regs *regs = vop2->data->dump_regs;
-	uint32_t buf[128];
-	uint32_t len = ARRAY_SIZE(buf);
+	uint32_t len = 128;
 	unsigned int n, i, j;
 	resource_size_t offset_addr;
-	uint32_t base;
+	uint32_t offset;
 	struct drm_crtc *first_active_crtc = NULL;
+	struct vop2_resource *res;
 
 	if (!cstate->active)
 		return;
@@ -7281,18 +8401,21 @@ static void vop2_crtc_regs_dump(struct drm_crtc *crtc, struct seq_file *s)
 
 	n = vop2->data->dump_regs_size;
 	for (i = 0; i < n; i++) {
-		base = regs[i].offset;
-		offset_addr = vop2->res->start + base;
-		len = ARRAY_SIZE(buf);
+		res = vop2_get_resource(vop2, &regs[i]);
+
+		offset = regs[i].offset;
+		offset_addr = res->res->start + offset;
+
+		len = 128;
 		if (regs[i].size)
-			len = min(len, regs[i].size >> 2);
+			len = regs[i].size >> 2;
 		DEBUG_PRINT("\n%s:\n", regs[i].name);
 		for (j = 0; j < len;) {
 			DEBUG_PRINT("%08x:  %08x %08x %08x %08x\n", (u32)offset_addr + j * 4,
-				    vop2_readl(vop2, base + (4 * j)),
-				    vop2_readl(vop2, base + (4 * (j + 1))),
-				    vop2_readl(vop2, base + (4 * (j + 2))),
-				    vop2_readl(vop2, base + (4 * (j + 3))));
+				    readl(res->regs + offset + (4 * j)),
+				    readl(res->regs + offset + (4 * (j + 1))),
+				    readl(res->regs + offset + (4 * (j + 2))),
+				    readl(res->regs + offset + (4 * (j + 3))));
 			j += 4;
 		}
 	}
@@ -7305,12 +8428,12 @@ static void vop2_crtc_active_regs_dump(struct drm_crtc *crtc, struct seq_file *s
 	const struct vop2_data *vop2_data = vop2->data;
 	struct drm_crtc_state *cstate = crtc->state;
 	const struct vop_dump_regs *regs = vop2->data->dump_regs;
-	uint32_t buf[128];
-	uint32_t len = ARRAY_SIZE(buf);
+	uint32_t len = 128;
 	unsigned int n, i, j;
-	resource_size_t offset_addr;
-	uint32_t base;
+	resource_size_t offset_addr = 0;
+	uint32_t offset = 0;
 	struct drm_crtc *first_active_crtc = NULL;
+	struct vop2_resource *res;
 
 	if (!cstate->active)
 		return;
@@ -7328,24 +8451,60 @@ static void vop2_crtc_active_regs_dump(struct drm_crtc *crtc, struct seq_file *s
 
 	n = vop2->data->dump_regs_size;
 	for (i = 0; i < n; i++) {
+		res = vop2_get_resource(vop2, &regs[i]);
+
+		offset = regs[i].offset;
+		offset_addr = res->res->start + offset;
+
 		if (regs[i].state.mask &&
-		    REG_GET(vop2, regs[i].state) != regs[i].enable_state)
+		    REG_GET(res->regs, regs[i].state) != regs[i].enable_state)
 			continue;
-		base = regs[i].offset;
-		offset_addr = vop2->res->start + base;
-		len = ARRAY_SIZE(buf);
+		len = 128;
 		if (regs[i].size)
-			len = min(len, regs[i].size >> 2);
+			len = regs[i].size >> 2;
 		DEBUG_PRINT("\n%s:\n", regs[i].name);
 		for (j = 0; j < len;) {
 			DEBUG_PRINT("%08x:  %08x %08x %08x %08x\n", (u32)offset_addr + j * 4,
-				    vop2_readl(vop2, base + (4 * j)),
-				    vop2_readl(vop2, base + (4 * (j + 1))),
-				    vop2_readl(vop2, base + (4 * (j + 2))),
-				    vop2_readl(vop2, base + (4 * (j + 3))));
+				    readl(res->regs + offset + (4 * j)),
+				    readl(res->regs + offset + (4 * (j + 1))),
+				    readl(res->regs + offset + (4 * (j + 2))),
+				    readl(res->regs + offset + (4 * (j + 3))));
 			j += 4;
 		}
 	}
+}
+
+static int vop2_crtc_regs_write(struct drm_crtc *crtc, phys_addr_t address, u32 val)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct drm_crtc_state *cstate = crtc->state;
+	void __iomem *regs;
+	struct vop2_resource *resources[4] = {&vop2->base_res,
+					      &vop2->lut_res,
+					      &vop2->acm_res,
+					      &vop2->sharp_res};
+	u32 offset = 0, i = 0, res_num = ARRAY_SIZE(resources);
+
+	if (!cstate->active) {
+		DRM_DEV_ERROR(vop2->dev, "Video port%d is disabled\n", vp->id);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < res_num; i++) {
+		if (resources[i]->res && address >= resources[i]->res->start &&
+		    address < resources[i]->res->end) {
+			regs = resources[i]->regs;
+			offset = address - resources[i]->res->start;
+
+			writel(val, regs + offset);
+			return 0;
+		}
+	}
+
+	DRM_ERROR("unsupported address: %pa\n", &address);
+
+	return -ENXIO;
 }
 
 static int vop2_gamma_show(struct seq_file *s, void *data)
@@ -7358,7 +8517,7 @@ static int vop2_gamma_show(struct seq_file *s, void *data)
 		struct vop2_video_port *vp = &vop2->vps[i];
 
 		if (!vp->lut || !vp->gamma_lut_active ||
-		    !vop2->lut_regs || !vp->rockchip_crtc.crtc.state->enable) {
+		    !vop2->lut_res.regs || !vp->rockchip_crtc.crtc.state->enable) {
 			DEBUG_PRINT("Video port%d gamma disabled\n", vp->id);
 			continue;
 		}
@@ -7434,7 +8593,7 @@ static void rockchip_drm_vop2_pixel_shift_commit(struct drm_device *dev, struct 
 	int vp_id = vp->id;
 
 	if (vop2->active_vp_mask & BIT(vp_id)) {
-		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_PIXEL_SHIFT, "vop2 pixel shift x:%d, y:%d\n",
+		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_PIXEL_SHIFT, "vop2 pixel shift x:%d, y:%d",
 				 vcstate->shift_x, vcstate->shift_y);
 		rockchip_drm_vop2_pixel_shift_duplicate_commit(dev);
 	}
@@ -7561,40 +8720,51 @@ static struct drm_info_list vop2_debugfs_files[] = {
 	{ "cubic_lut", vop2_cubic_lut_show, 0, NULL },
 };
 
-static int vop2_crtc_debugfs_init(struct drm_minor *minor, struct drm_crtc *crtc)
+static int vop2_crtc_late_register(struct drm_crtc *crtc)
 {
+	struct drm_minor *minor = crtc->dev->primary;
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
 	int ret, i;
 	char name[12];
 
 	snprintf(name, sizeof(name), "video_port%d", vp->id);
-	vop2->debugfs = debugfs_create_dir(name, minor->debugfs_root);
-	if (!vop2->debugfs)
+	vp->debugfs = debugfs_create_dir(name, minor->debugfs_root);
+	if (!vp->debugfs)
 		return -ENOMEM;
 
-	vop2->debugfs_files = kmemdup(vop2_debugfs_files, sizeof(vop2_debugfs_files),
+	vp->debugfs_files = kmemdup(vop2_debugfs_files, sizeof(vop2_debugfs_files),
 				      GFP_KERNEL);
-	if (!vop2->debugfs_files) {
+	if (!vp->debugfs_files) {
 		ret = -ENOMEM;
 		goto remove;
 	}
 #if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	rockchip_drm_add_dump_buffer(crtc, vop2->debugfs);
-	rockchip_drm_debugfs_add_color_bar(crtc, vop2->debugfs);
+	rockchip_drm_add_dump_buffer(crtc, vp->debugfs);
+	rockchip_drm_debugfs_add_color_bar(crtc, vp->debugfs);
+	rockchip_drm_debugfs_add_regs_write(crtc, vp->debugfs);
+	rockchip_drm_debugfs_add_dclk_rate(crtc, vp->debugfs);
+	rockchip_drm_debugfs_add_dovi_mode(crtc, vp->debugfs);
 #endif
 	for (i = 0; i < ARRAY_SIZE(vop2_debugfs_files); i++)
-		vop2->debugfs_files[i].data = vop2;
+		vp->debugfs_files[i].data = vop2;
 
-	drm_debugfs_create_files(vop2->debugfs_files,
+	drm_debugfs_create_files(vp->debugfs_files,
 				 ARRAY_SIZE(vop2_debugfs_files),
-				 vop2->debugfs,
+				 vp->debugfs,
 				 minor);
 	return 0;
 remove:
-	debugfs_remove(vop2->debugfs);
-	vop2->debugfs = NULL;
+	debugfs_remove(vp->debugfs);
+	vp->debugfs = NULL;
 	return ret;
+}
+
+static void vop2_crtc_early_unregister(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+
+	debugfs_remove_recursive(vp->debugfs);
 }
 
 static enum drm_mode_status
@@ -7614,8 +8784,10 @@ vop2_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 	 * modes of the right VP should be set as invalid when vop2 is working in
 	 * splice mode.
 	 */
-	if (vp->splice_mode_right)
+	if (vp->splice_mode_right) {
+		DRM_DEV_DEBUG(vop2->dev, "vp%d is in splice mode right\n", vp->id);
 		return MODE_BAD;
+	}
 
 	if ((active_vp_mask & BIT(ROCKCHIP_VOP_VP1)) && !vcstate->splice_mode &&
 	    mode->hdisplay > VOP2_MAX_VP_OUTPUT_WIDTH) {
@@ -7629,37 +8801,73 @@ vop2_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 
 	if (mode->hdisplay > vp_data->max_output.width)
 		return MODE_BAD_HVALUE;
+	}
 
 	if (mode->flags & DRM_MODE_FLAG_DBLCLK || vcstate->output_if & VOP_OUTPUT_IF_BT656)
 		request_clock *= 2;
 
 	/* Pixel rate verify */
-	if (request_clock > vp_data->dclk_max / 1000)
+	if (request_clock > vp_data->dclk_max / 1000) {
+		DRM_DEV_DEBUG(vop2->dev, "request_clock:%d is out of dclk_max:%ld\n",
+			      request_clock, vp_data->dclk_max / 1000);
 		return MODE_CLOCK_HIGH;
+	}
 
-	if ((request_clock <= VOP2_MAX_DCLK_RATE) &&
-	    (vop2_extend_clk_find_by_name(vop2, "hdmi0_phy_pll") ||
+	if (mode->clock > VOP2_MAX_DCLK_RATE) {
+		if (vop2->version == VOP_VERSION_RK3576)
+			request_clock = request_clock >> 1;
+		else if (vop2->version == VOP_VERSION_RK3588)
+			request_clock = request_clock >> 2;
+	}
+	if ((vop2_extend_clk_find_by_name(vop2, "hdmi0_phy_pll") ||
 	     vop2_extend_clk_find_by_name(vop2, "hdmi1_phy_pll"))) {
-		clock = request_clock;
-	} else {
-		if (request_clock > VOP2_MAX_DCLK_RATE) {
-			if (vop2->version == VOP_VERSION_RK3576)
-				request_clock = request_clock >> 1;
-			else if (vop2->version == VOP_VERSION_RK3588)
-				request_clock = request_clock >> 2;
+		if (mode->clock > VOP2_MAX_DCLK_RATE) {
+			clock = rockchip_drm_dclk_round_rate(vop2->version,
+							     vp->dclk_parent ? vp->dclk_parent :
+							     vp->dclk, request_clock * 1000) / 1000;
+		} else {
+			/*
+			 * If extend_dclk_phy_pll_shared_mode is true, it assume
+			 * that any dclk rate support(except RK3588 VP3). Otherwise,
+			 * only hdmi can support any dclk rate.
+			 */
+			if (vop2->extend_phy_pll_shared_mode) {
+				if ((vop2->version == VOP_VERSION_RK3588) && vp->id == 3) {
+					clock = rockchip_drm_dclk_round_rate(vop2->version,
+									     vp->dclk,
+									     request_clock * 1000);
+					clock /= 1000;
+				} else {
+					clock = request_clock;
+				}
+			} else if (vcstate->output_type == DRM_MODE_CONNECTOR_HDMIA) {
+				clock = request_clock;
+			} else {
+				clock = rockchip_drm_dclk_round_rate(vop2->version,
+								     vp->dclk_parent ?
+								     vp->dclk_parent :
+								     vp->dclk,
+								     request_clock * 1000) / 1000;
+			}
 		}
+	} else {
 		clock = rockchip_drm_dclk_round_rate(vop2->version,
-						     vp->dclk_parent ? vp->dclk_parent : vp->dclk,
-						     request_clock * 1000) / 1000;
+						     vp->dclk_parent ? clk_get_parent(vp->dclk) :
+						     vp->dclk, request_clock * 1000) / 1000;
 	}
 
 	/*
 	 * Hdmi or DisplayPort request a Accurate clock.
 	 */
 	if (vcstate->output_type == DRM_MODE_CONNECTOR_HDMIA ||
-	    vcstate->output_type == DRM_MODE_CONNECTOR_DisplayPort)
-		if (clock != request_clock)
+	    vcstate->output_type == DRM_MODE_CONNECTOR_DisplayPort) {
+		if (clock != request_clock) {
+			DRM_DEV_DEBUG(vop2->dev,
+				      "round rate:%d is not equal to request rate:%d\n",
+				      clock, request_clock);
 			return MODE_CLOCK_RANGE;
+		}
+	}
 
 	return MODE_OK;
 }
@@ -7738,39 +8946,27 @@ static size_t vop2_crtc_bandwidth(struct drm_crtc *crtc,
 	uint16_t htotal = adjusted_mode->crtc_htotal;
 	uint16_t vdisplay = adjusted_mode->crtc_vdisplay;
 	int clock = adjusted_mode->crtc_clock;
-	struct drm_atomic_state *state = crtc_state->state;
 	struct vop2_plane_state *vpstate;
 	struct drm_plane_state *pstate;
 	struct vop2_bandwidth *pbandwidth;
 	struct drm_plane *plane;
 	u64 line_bw_mbyte = 0;
 	int8_t cnt = 0, plane_num = 0;
-	int i = 0;
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	struct vop_dump_list *pos, *n;
-	struct vop2_video_port *vp = to_vop2_video_port(crtc);
-#endif
 
 	if (!htotal || !vdisplay)
 		return 0;
 
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	if (!vp->rockchip_crtc.vop_dump_list_init_flag) {
-		INIT_LIST_HEAD(&vp->rockchip_crtc.vop_dump_list_head);
-		vp->rockchip_crtc.vop_dump_list_init_flag = true;
-	}
-	list_for_each_entry_safe(pos, n, &vp->rockchip_crtc.vop_dump_list_head, entry) {
-		list_del(&pos->entry);
-	}
-	if (vp->rockchip_crtc.vop_dump_status == DUMP_KEEP ||
-	    vp->rockchip_crtc.vop_dump_times > 0) {
-		vp->rockchip_crtc.frame_count++;
-	}
-#endif
+	/*
+	 * userspace maybe want to change some property and commit new frame
+	 * without any plane, so we need use api drm_atomic_crtc_for_each_plane
+	 * to get current plane or bandwidth info correctly.
+	 */
+	drm_atomic_crtc_for_each_plane(plane, crtc) {
+		pstate = plane->state;
+		if (!pstate || pstate->crtc != crtc || !pstate->fb)
+			continue;
 
-	for_each_new_plane_in_state(state, plane, pstate, i) {
-		if (pstate->crtc == crtc)
-			plane_num++;
+		plane_num++;
 	}
 
 	vop_bw_info->plane_num += plane_num;
@@ -7779,9 +8975,10 @@ static size_t vop2_crtc_bandwidth(struct drm_crtc *crtc,
 	if (!pbandwidth)
 		return -ENOMEM;
 
-	for_each_new_plane_in_state(state, plane, pstate, i) {
+	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		int act_w, act_h, bpp, afbc_fac;
 		int fps = drm_mode_vrefresh(adjusted_mode);
+		pstate = plane->state;
 
 		if (!pstate || pstate->crtc != crtc || !pstate->fb)
 			continue;
@@ -7878,6 +9075,36 @@ static int vop2_crtc_set_color_bar(struct drm_crtc *crtc, enum rockchip_color_ba
 		VOP_MODULE_SET(vop2, vp, color_bar_en, 1);
 		vop2_cfg_done(crtc);
 		break;
+	case ROCKCHIP_COLOR_BAR_HORIZONTAL_COLOR_GRADIENT:
+		DRM_INFO("enable horizontal color gradient in VP%d\n", vp->id);
+		VOP_MODULE_SET(vop2, vp, color_bar_mode, 2);
+		VOP_MODULE_SET(vop2, vp, color_bar_en, 1);
+		vop2_cfg_done(crtc);
+		break;
+	case ROCKCHIP_COLOR_BAR_VERTICAL_COLOR_GRADIENT:
+		DRM_INFO("enable vertical color gradient in VP%d\n", vp->id);
+		VOP_MODULE_SET(vop2, vp, color_bar_mode, 3);
+		VOP_MODULE_SET(vop2, vp, color_bar_en, 1);
+		vop2_cfg_done(crtc);
+		break;
+	case ROCKCHIP_COLOR_BAR_MUTANT:
+		DRM_INFO("enable mutant color in VP%d\n", vp->id);
+		VOP_MODULE_SET(vop2, vp, color_bar_mode, 4);
+		VOP_MODULE_SET(vop2, vp, color_bar_en, 1);
+		vop2_cfg_done(crtc);
+		break;
+	case ROCKCHIP_COLOR_BAR_FIX0:
+		DRM_INFO("enable fix black color in VP%d\n", vp->id);
+		VOP_MODULE_SET(vop2, vp, color_bar_mode, 5);
+		VOP_MODULE_SET(vop2, vp, color_bar_en, 1);
+		vop2_cfg_done(crtc);
+		break;
+	case ROCKCHIP_COLOR_BAR_FIX1:
+		DRM_INFO("enable fix white color in VP%d\n", vp->id);
+		VOP_MODULE_SET(vop2, vp, color_bar_mode, 6);
+		VOP_MODULE_SET(vop2, vp, color_bar_en, 1);
+		vop2_cfg_done(crtc);
+		break;
 	default:
 		DRM_INFO("Unsupported color bar mode\n");
 		ret = -EINVAL;
@@ -7903,15 +9130,55 @@ static int vop2_crtc_get_crc(struct drm_crtc *crtc)
 	return 0;
 }
 
+static void vop2_iommu_fault_handler(struct drm_crtc *crtc, struct iommu_domain *iommu)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct drm_device *drm_dev = vop2->drm_dev;
+	struct rockchip_drm_private *private = drm_dev->dev_private;
+
+	if (!vop2->report_iommu_fault)
+		return;
+
+	vop2->iommu_fault_in_progress = true;
+
+	rockchip_drm_send_error_event(private, ROCKCHIP_DRM_ERROR_EVENT_IOMMU_FAULT);
+}
+
+#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
+static unsigned long vop2_crtc_get_dclk_rate(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	unsigned long rate, count;
+
+	/* not support */
+	if (!vp->regs->calc_dclk_cnt.mask)
+		return 0;
+
+	VOP_MODULE_SET(vop2, vp, calc_clk_en, 1);
+
+	usleep_range(500, 1000);
+	count = VOP_MODULE_GET(vop2, vp, calc_dclk_cnt);
+	rate = clk_get_rate(vop2->hclk);
+
+	/* calc_dclk_cnt is the count number when hclk counts to 5000 */
+	rate = rate / 5000 * count;
+
+	VOP_MODULE_SET(vop2, vp, calc_clk_en, 0);
+	return rate;
+}
+#endif
+
 static const struct rockchip_crtc_funcs private_crtc_funcs = {
 	.loader_protect = vop2_crtc_loader_protect,
 	.cancel_pending_vblank = vop2_crtc_cancel_pending_vblank,
 	.sysfs_init = vop2_crtc_sysfs_init,
 	.sysfs_fini = vop2_crtc_sysfs_fini,
-	.debugfs_init = vop2_crtc_debugfs_init,
 	.debugfs_dump = vop2_crtc_debugfs_dump,
 	.regs_dump = vop2_crtc_regs_dump,
 	.active_regs_dump = vop2_crtc_active_regs_dump,
+	.regs_write = vop2_crtc_regs_write,
 	.bandwidth = vop2_crtc_bandwidth,
 	.crtc_close = vop2_crtc_close,
 	.te_handler = vop2_crtc_te_handler,
@@ -7923,6 +9190,10 @@ static const struct rockchip_crtc_funcs private_crtc_funcs = {
 	.crtc_set_color_bar = vop2_crtc_set_color_bar,
 	.set_aclk = vop2_set_aclk_rate,
 	.get_crc = vop2_crtc_get_crc,
+	.iommu_fault_handler = vop2_iommu_fault_handler,
+#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
+	.crtc_get_dclk_rate = vop2_crtc_get_dclk_rate,
+#endif
 };
 
 static bool vop2_crtc_mode_fixup(struct drm_crtc *crtc,
@@ -7937,6 +9208,7 @@ static bool vop2_crtc_mode_fixup(struct drm_crtc *crtc,
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(new_crtc_state);
 
 	drm_mode_set_crtcinfo(adj_mode, CRTC_INTERLACE_HALVE_V | CRTC_STEREO_DOUBLE);
+
 	/*
 	 * For RK3568 and RK3588, the hactive of video timing must
 	 * be 4-pixel aligned.
@@ -7956,13 +9228,61 @@ static bool vop2_crtc_mode_fixup(struct drm_crtc *crtc,
 				 vp->id, old_hdisplay, adj_mode->crtc_hdisplay);
 		}
 	}
+
 	/*
-	 * For RK3576 YUV420 output, hden signal introduce one cycle delay,
-	 * so we need to adjust hfp and hbp to compatible with this design.
+	 * When the dsc bpp is less than 9, hdmi output will flash on TV.
+	 * It is speculated that the reason is that pixel rate of sink
+	 * decoding is not enough.
+	 * Taking 8bpp as an example, dsc clk needs to be 1/3 of the input
+	 * clk. the theoretical calculation of DEN compression 1/3, at this
+	 * time, the clk of vop dsc to hdmi tx can be reduced to about 260M
+	 * to meet the 8bpp transmission.
+	 * RK3588 dsc clk only supports 1/2 frequency division, so dsc clk
+	 * is 1/2 input clk, which needs to increase blank, which is
+	 * equivalent to compressing the absolute DEN time. TV is likely to
+	 * decode at a decoding rate of around 260M. DEN absolute time
+	 * shortening results in abnormal TV decoding.
+	 * So the value of hblank needs to be reduced when bpp is below 9.
+	 * The measurement can be displayed normally on TV, but reducing
+	 * the hblank will result in non-standard timing of the hdmi output.
+	 * This may cause compatibility issues and hdmi cts certification
+	 * may fail.
 	 */
-	if (vop2->version == VOP_VERSION_RK3576 && vcstate->output_mode == ROCKCHIP_OUT_MODE_YUV420) {
-		adj_mode->crtc_hsync_start += 2;
-		adj_mode->crtc_hsync_end += 2;
+	if (vop2->version == VOP_VERSION_RK3588) {
+		if (output_if_is_hdmi(vcstate->output_if)) {
+			if (vcstate->dsc_sink_cap.target_bits_per_pixel_x16 < 0x90 &&
+			    vcstate->dsc_enable) {
+				u8 vrefresh = drm_mode_vrefresh(adj_mode);
+
+				adj_mode->crtc_hsync_start = adj_mode->hdisplay + 10;
+				adj_mode->crtc_hsync_end = adj_mode->crtc_hsync_start + 10;
+				adj_mode->crtc_htotal = adj_mode->crtc_hsync_end + 10;
+				adj_mode->crtc_clock =
+					(u32)adj_mode->crtc_htotal * adj_mode->crtc_vtotal *
+					vrefresh / 1000;
+			}
+		}
+	}
+
+	if (vop2->version == VOP_VERSION_RK3576) {
+		/*
+		 * For RK3576 YUV420 output, hden signal introduce one cycle delay,
+		 * so we need to adjust hfp and hbp to compatible with this design.
+		 */
+		if (vcstate->output_mode == ROCKCHIP_OUT_MODE_YUV420) {
+			adj_mode->crtc_hsync_start += 2;
+			adj_mode->crtc_hsync_end += 2;
+		}
+		/*
+		 * For RK3576 DP output, vp send 2 pixels 1 cycle. So the hactive,
+		 * hfp, hsync, hbp should be 2-pixel aligned.
+		 */
+		if (output_if_is_dp(vcstate->output_if)) {
+			adj_mode->crtc_hdisplay += adj_mode->crtc_hdisplay % 2;
+			adj_mode->crtc_hsync_start += adj_mode->crtc_hsync_start % 2;
+			adj_mode->crtc_hsync_end += adj_mode->crtc_hsync_end % 2;
+			adj_mode->crtc_htotal += adj_mode->crtc_htotal % 2;
+		}
 	}
 
 	if (mode->flags & DRM_MODE_FLAG_DBLCLK || vcstate->output_if & VOP_OUTPUT_IF_BT656)
@@ -7976,7 +9296,7 @@ static bool vop2_crtc_mode_fixup(struct drm_crtc *crtc,
 	if (vop2->version == VOP_VERSION_RK3528 && vcstate->output_if & VOP_OUTPUT_IF_BT656)
 		adj_mode->crtc_clock *= 4;
 
-	if (vp->mcu_timing.mcu_pix_total)
+	if (vcstate->output_if & VOP_OUTPUT_IF_RGB)
 		adj_mode->crtc_clock *= rockchip_drm_get_cycles_per_pixel(vcstate->bus_format) *
 					(vp->mcu_timing.mcu_pix_total + 1);
 
@@ -7994,8 +9314,8 @@ static bool vop2_crtc_mode_fixup(struct drm_crtc *crtc,
 	if (adj_mode->crtc_clock <= VOP2_MAX_DCLK_RATE) {
 		adj_mode->crtc_clock =
 			rockchip_drm_dclk_round_rate(vop2->version,
-						     vp->dclk_parent ? vp->dclk_parent : vp->dclk,
-						     adj_mode->crtc_clock * 1000);
+						     vp->dclk_parent ? clk_get_parent(vp->dclk) :
+						     vp->dclk, adj_mode->crtc_clock * 1000);
 		adj_mode->crtc_clock = DIV_ROUND_UP(adj_mode->crtc_clock, 1000);
 	}
 	return true;
@@ -8050,9 +9370,9 @@ static void vop2_dither_setup(struct rockchip_crtc_state *vcstate, struct drm_cr
 		pre_dither_down_en = false;
 
 	if (vp_data->feature & VOP_FEATURE_POST_FRC_V2 && pre_dither_down_en) {
-		vop2_writel(vop2, RK3576_VP0_POST_DITHER_FRC_0, 0x00000000);
-		vop2_writel(vop2, RK3576_VP0_POST_DITHER_FRC_1, 0x01000100);
-		vop2_writel(vop2, RK3576_VP0_POST_DITHER_FRC_2, 0x04030100);
+		VOP_MODULE_SET(vop2, vp, dither_frc_0, 0x00000000);
+		VOP_MODULE_SET(vop2, vp, dither_frc_1, 0x01000100);
+		VOP_MODULE_SET(vop2, vp, dither_frc_2, 0x04030100);
 
 		VOP_MODULE_SET(vop2, vp, pre_dither_down_en, 0);
 		VOP_MODULE_SET(vop2, vp, dither_down_en, 1);/* enable frc2.0 do 10->8 */
@@ -8276,6 +9596,11 @@ static int vop2_calc_if_clk(struct drm_crtc *crtc, const struct vop2_connector_i
 		if (vcstate->dsc_enable) {
 			hdmi_edp_pixclk = vcstate->dsc_cds_clk_rate << 1;
 			hdmi_edp_dclk = vcstate->dsc_cds_clk_rate;
+			/*
+			 * For HDMI DSC mode, the dclk_out_rate should be the same
+			 * as dclk_core_rate.
+			 */
+			dclk_out_rate = dclk_core_rate;
 		} else {
 			hdmi_edp_pixclk = (dclk_core_rate << 1) / K;
 			hdmi_edp_dclk = dclk_core_rate / K;
@@ -8353,13 +9678,19 @@ static int vop2_calc_if_clk(struct drm_crtc *crtc, const struct vop2_connector_i
 		}
 	}
 
+	/*
+	 * For RK3588, dclk_out is designed for DP, MIPI(both DSC and non-DSC mode)
+	 * and HDMI in DSC mode.
+	 */
 	if (dclk_core_rate > if_pixclk->rate) {
 		clk_set_rate(dclk_core->hw.clk, dclk_core_rate);
-		if (output_if_is_mipi(conn_id))
+		if (output_if_is_mipi(conn_id) ||
+		    (output_if_is_hdmi(conn_id) && vcstate->dsc_enable))
 			clk_set_rate(dclk_out->hw.clk, dclk_out_rate);
 		ret = vop2_cru_set_rate(if_pixclk, if_dclk);
 	} else {
-		if (output_if_is_mipi(conn_id))
+		if (output_if_is_mipi(conn_id) ||
+		    (output_if_is_hdmi(conn_id) && vcstate->dsc_enable))
 			clk_set_rate(dclk_out->hw.clk, dclk_out_rate);
 		ret = vop2_cru_set_rate(if_pixclk, if_dclk);
 		clk_set_rate(dclk_core->hw.clk, dclk_core_rate);
@@ -8408,7 +9739,8 @@ static int vop2_calc_dsc_clk(struct drm_crtc *crtc)
 	 * so when txp_clk is equal to v_pixclk, we set dsc_cds = crtc_clock / 4,
 	 * otherwise dsc_cds = crtc_clock / 8;
 	 */
-	vcstate->dsc_cds_clk_rate = v_pixclk / (vcstate->dsc_txp_clk_rate == v_pixclk ? 4 : 8);
+	vcstate->dsc_cds_clk_rate = v_pixclk;
+	do_div(vcstate->dsc_cds_clk_rate, (vcstate->dsc_txp_clk_rate == v_pixclk ? 4 : 8));
 
 	return 0;
 }
@@ -8618,7 +9950,7 @@ static void vop2_crtc_enable_dsc(struct drm_crtc *crtc, struct drm_crtc_state *o
 	const struct vop2_data *vop2_data = vop2->data;
 	const struct vop2_dsc_data *dsc_data = &vop2_data->dsc[dsc_id];
 	bool mipi_ds_mode = false;
-	uint32_t *reg_base = vop2->regs;
+	uint32_t *reg_base = vop2->base_res.regs;
 	u32 offset = 0;
 
 	if (!vop2->data->nr_dscs) {
@@ -8785,6 +10117,27 @@ static void vop2_setup_dual_channel_if(struct drm_crtc *crtc)
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
+
+	/*
+	 * RK3576 VOP split and post-scaler use the same line buffer.
+	 * If enable split, post-scaler must be disabled.
+	 */
+	if (vop2->version == VOP_VERSION_RK3576) {
+		DRM_ERROR("split is enabled, post-scaler shouldn't be set\n");
+		vcstate->left_margin = 100;
+		vcstate->right_margin = 100;
+		vcstate->top_margin = 100;
+		vcstate->bottom_margin = 100;
+	}
+
+	/*
+	 * VOP split and sharp use the same line buffer. If enable
+	 * split, sharp must be disabled completely.
+	 */
+	if (vp_data->feature & VOP_FEATURE_POST_SHARP)
+		writel(0, vop2->sharp_res.regs);
 
 	if (output_if_is_lvds(vcstate->output_if) &&
 	    (vcstate->output_flags & ROCKCHIP_OUTPUT_DUAL_CHANNEL_ODD_EVEN_MODE)) {
@@ -8993,6 +10346,10 @@ static void vop3_setup_pipe_dly(struct vop2_video_port *vp, const struct vop2_zp
 		if (vop2_cluster_window(win))
 			dly |= dly << 8;
 
+		/* cursor bypass other layer mix, so need to add extra cursor dly */
+		if (vop2_cursor_window(win))
+			dly += vp_data->cursor_dly;
+
 		win->dly_num = dly;
 	}
 }
@@ -9096,6 +10453,46 @@ static inline char *vop2_output_if_to_string(unsigned long inf)
 				      ARRAY_SIZE(vop2_output_if_name_list));
 }
 
+/* vop2_layer_phy_id */
+static const char *const vop2_layer_name_list[] = {
+	"Cluster0",
+	"Cluster1",
+	"Esmart0",
+	"Esmart1",
+	"Smart0",
+	"Smart1",
+	"Cluster2",
+	"Cluster3",
+	"Esmart2",
+	"Esmart3",
+};
+
+static char *vop2_plane_mask_to_string(unsigned long mask)
+{
+	return vop2_bitmask_to_string(mask, vop2_layer_name_list,
+				      ARRAY_SIZE(vop2_layer_name_list));
+}
+
+static inline const char *vop2_plane_phys_id_to_string(unsigned long phys_id)
+{
+	if (phys_id == ROCKCHIP_VOP2_PHY_ID_INVALID)
+		return "INVALID";
+
+	if (WARN_ON(phys_id >= ARRAY_SIZE(vop2_layer_name_list)))
+		return NULL;
+
+	return vop2_layer_name_list[phys_id];
+}
+
+static bool vop2_is_left_right_or_odd_even_mode(struct rockchip_crtc_state *vcstate)
+{
+	if (!(vcstate->output_flags & ROCKCHIP_OUTPUT_DUAL_CHANNEL_LEFT_RIGHT_MODE) &&
+	    !(vcstate->output_flags & ROCKCHIP_OUTPUT_DUAL_CHANNEL_ODD_EVEN_MODE))
+		return false;
+
+	return true;
+}
+
 static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
@@ -9139,6 +10536,7 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 	}
 
 	vop2->active_vp_mask |= BIT(vp->id);
+	vop2->active_display_mask |= BIT(vp->id);
 	vop2_set_system_status(vop2, true);
 	rockchip_request_late_resume();
 
@@ -9315,8 +10713,7 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 		}
 	}
 
-	if (vcstate->output_flags & ROCKCHIP_OUTPUT_DUAL_CHANNEL_LEFT_RIGHT_MODE ||
-	    vcstate->output_flags & ROCKCHIP_OUTPUT_DUAL_CHANNEL_ODD_EVEN_MODE)
+	if (vop2_is_left_right_or_odd_even_mode(vcstate))
 		vop2_setup_dual_channel_if(crtc);
 
 	if (vcstate->output_if & VOP_OUTPUT_IF_eDP0) {
@@ -9473,10 +10870,15 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 
 	VOP_MODULE_SET(vop2, vp, dsp_vtotal, vtotal);
 	VOP_MODULE_SET(vop2, vp, dsp_vs_end, vsync_len);
-	/**
-	 * when display interface support vrr, config vtotal valid immediately
+	/*
+	 * when display interface support vrr, config vtotal
+	 * valid immediately except HDMI QMS-VRR. HDMI QMS-VRR
+	 * requires cfg done to accurately handle the vrr process.
+	 * Fixme: HDMI GAMING-VRR needs to config vtotal valid immediately,
+	 * the next version will be implemented.
 	 */
-	if (vcstate->max_refresh_rate && vcstate->min_refresh_rate)
+	if (vcstate->max_refresh_rate && vcstate->min_refresh_rate &&
+	    !output_if_is_hdmi(vcstate->output_if))
 		VOP_MODULE_SET(vop2, vp, sw_dsp_vtotal_imd, 1);
 
 	snprintf(clk_name, sizeof(clk_name), "dclk_out%d", vp->id);
@@ -9550,11 +10952,13 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 	 */
 	if (vop2->version <= VOP_VERSION_RK3576 &&
 	    vp_data->feature & VOP_FEATURE_POST_ACM) {
-		writel(0, vop2->acm_regs + RK3528_ACM_CTRL);
+		writel(0, vop2->acm_res.regs + RK3528_ACM_CTRL);
 		VOP_MODULE_SET(vop2, vp, acm_bypass_en, 0);
 	}
 	if (is_vop3(vop2))
 		vop3_setup_pipe_dly(vp, NULL);
+	if (vp_data->feature & VOP_FEATURE_DOVI)
+		vop2_dovi_init(crtc);
 
 	vop2_crtc_setup_output_mode(crtc);
 
@@ -9582,10 +10986,6 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 		vop3_mcu_mode_setup(crtc);
 	}
 
-	if (!vp->loader_protect)
-		vop2_clk_reset(vp->dclk_rst);
-	if (vcstate->dsc_enable)
-		rk3588_vop2_dsc_cfg_done(crtc);
 	drm_crtc_vblank_on(crtc);
 	/*
 	 * restore the lut table.
@@ -9698,6 +11098,59 @@ static void vop2_update_post_csc_info(struct vop2_video_port *vp,
 		memset(&vp->csc_info, 0, sizeof(struct post_csc));
 }
 
+/*
+ * DOVI will set mode changed at the following case:
+ * (1) Enter or Exit dovi output mode[judge by old/new crtc state];
+ * (2) Keep dovi output mode, and change from non dovi video to dovi video[judge
+ *     by core1 bypass_composer state], except dovi_mode changed to non zero value
+ *     by userspace.
+ */
+static bool vop2_dovi_mode_changed(struct drm_crtc *crtc,
+				   struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+	struct rockchip_crtc_state *new_vcstate = to_rockchip_crtc_state(new_crtc_state);
+	struct rockchip_crtc_state *old_vcstate = to_rockchip_crtc_state(old_crtc_state);
+	struct drm_property_blob *new_blob = new_vcstate->hdr_ext_data;
+	struct drm_property_blob *old_blob = old_vcstate->hdr_ext_data;
+	struct rockchip_drm_private *private = crtc->dev->dev_private;
+	struct hdr_extend *old_hdr_data, *new_hdr_data;
+	bool mode_changed = false;
+
+	if (!old_blob && new_blob) {
+		new_hdr_data = (struct hdr_extend *)new_vcstate->hdr_ext_data->data;
+		if (new_hdr_data->hdr_type == HDR_DOVI)
+			mode_changed = true;
+	} else if (!new_blob && old_blob) {
+		old_hdr_data = (struct hdr_extend *)old_vcstate->hdr_ext_data->data;
+		if (old_hdr_data->hdr_type == HDR_DOVI)
+			mode_changed = true;
+	} else if (old_blob && new_blob) {
+		struct dovi_regs *old_dovi_reg_data, *new_dovi_reg_data;
+
+		new_hdr_data = (struct hdr_extend *)new_vcstate->hdr_ext_data->data;
+		old_hdr_data = (struct hdr_extend *)old_vcstate->hdr_ext_data->data;
+		if (old_hdr_data->hdr_type != new_hdr_data->hdr_type) {
+			mode_changed = true;
+		} else if (old_hdr_data->hdr_type == new_hdr_data->hdr_type &&
+			   old_hdr_data->hdr_type == HDR_DOVI &&
++			   private->dovi_mode == 0) {
+			old_dovi_reg_data = &old_hdr_data->dovi_data;
+			new_dovi_reg_data = &new_hdr_data->dovi_data;
+
+			/* dovi core1 bypass_composer change from 1 to 0 must enter mode_changed */
+			if ((old_dovi_reg_data->core1[1] & BIT(0)) == 1 &&
+			    (new_dovi_reg_data->core1[1] & BIT(0)) == 0) {
+				mode_changed = true;
+				DRM_INFO("dovi core1 bypass_composer from 1 to 0\n");
+			}
+		}
+	}
+
+	return mode_changed;
+}
+
 static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
 				  struct drm_atomic_state *state)
 {
@@ -9708,22 +11161,24 @@ static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
 	struct drm_crtc_state *new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
 	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
-	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 	struct rockchip_crtc_state *new_vcstate = to_rockchip_crtc_state(new_crtc_state);
 	struct rockchip_crtc_state *old_vcstate = to_rockchip_crtc_state(old_crtc_state);
-	struct drm_display_mode *adjusted_mode = &crtc->state->adjusted_mode;
+	struct drm_display_mode *adjusted_mode = &new_crtc_state->adjusted_mode;
 
 	if (vop2_has_feature(vop2, VOP_FEATURE_SPLICE)) {
 		if (adjusted_mode->hdisplay > VOP2_MAX_VP_OUTPUT_WIDTH) {
-			vcstate->splice_mode = true;
+			new_vcstate->splice_mode = true;
 			splice_vp = &vop2->vps[vp_data->splice_vp_id];
 			splice_vp->splice_mode_right = true;
 			splice_vp->left_vp = vp;
 		}
 	}
 
-	if ((vcstate->request_refresh_rate != new_vcstate->request_refresh_rate) ||
-	    new_crtc_state->active_changed || new_crtc_state->mode_changed)
+	if (old_vcstate->request_refresh_rate != new_vcstate->request_refresh_rate)
+		vp->refresh_rate_change = true;
+	else if ((new_crtc_state->active_changed || new_crtc_state->mode_changed) &&
+		 (new_vcstate->request_refresh_rate >= new_vcstate->min_refresh_rate &&
+		  new_vcstate->request_refresh_rate <= new_vcstate->max_refresh_rate))
 		vp->refresh_rate_change = true;
 	else
 		vp->refresh_rate_change = false;
@@ -9735,6 +11190,10 @@ static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
 		vp->acm_state_changed = true;
 	else
 		vp->acm_state_changed = false;
+
+	if (vp_data->feature & VOP_FEATURE_DOVI)
+		new_crtc_state->mode_changed |=
+			vop2_dovi_mode_changed(crtc, state);
 
 	return 0;
 }
@@ -9969,6 +11428,29 @@ static void vop3_setup_dynamic_hdr(struct vop2_video_port *vp, uint8_t win_phys_
 	}
 }
 
+static void vop2_setup_hdr_dovi(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct dovi_regs *dovi_data;
+	struct hdr_extend *hdr_data;
+
+	if (!vop2_data->dovi->nr_dovi_cores || !vcstate || !vcstate->hdr_ext_data)
+		return;
+
+	hdr_data = (struct hdr_extend *)vcstate->hdr_ext_data->data;
+	if (!hdr_data || hdr_data->hdr_type != HDR_DOVI)
+		return;
+
+	dovi_data = &hdr_data->dovi_data;
+	if (dovi_data->input_mode == HDR_DOVI)
+		vp->dovi_hdr_in = true;
+	else
+		vp->dovi_hdr_in = false;
+}
+
 static void vop2_setup_hdr10(struct vop2_video_port *vp, uint8_t win_phys_id)
 {
 	struct vop2 *vop2 = vp->vop2;
@@ -9988,7 +11470,7 @@ static void vop2_setup_hdr10(struct vop2_video_port *vp, uint8_t win_phys_id)
 	bool sdr2hdr_en = 0;
 	bool sdr2hdr_tf = 0;
 	bool hdr2sdr_tf_update = 1;
-	bool sdr2hdr_tf_update = 0; /* default sdr2hdr curve is 1000 nit */
+	bool sdr2hdr_tf_update = 1;
 	unsigned long win_mask = vp->win_mask;
 	int phys_id;
 	bool have_sdr_layer = false;
@@ -10149,10 +11631,12 @@ static void vop2_parse_alpha(struct vop2_alpha_config *alpha_config,
 	alpha->src_alpha_ctrl.bits.factor_mode = ALPHA_ONE;
 
 	alpha->dst_alpha_ctrl.bits.alpha_mode = ALPHA_STRAIGHT;
-	if (alpha_config->dst_pixel_alpha_en && !dst_glb_alpha_en)
+	if (alpha_config->dst_pixel_alpha_en && dst_glb_alpha_en)
+		alpha->dst_alpha_ctrl.bits.blend_mode = ALPHA_PER_PIX_GLOBAL;
+	else if (alpha_config->dst_pixel_alpha_en && !dst_glb_alpha_en)
 		alpha->dst_alpha_ctrl.bits.blend_mode = ALPHA_PER_PIX;
 	else
-		alpha->dst_alpha_ctrl.bits.blend_mode = ALPHA_PER_PIX_GLOBAL;
+		alpha->dst_alpha_ctrl.bits.blend_mode = ALPHA_GLOBAL;
 	alpha->dst_alpha_ctrl.bits.alpha_cal_mode = ALPHA_NO_SATURATION;
 	alpha->dst_alpha_ctrl.bits.factor_mode = ALPHA_SRC_INVERSE;
 }
@@ -10192,9 +11676,9 @@ static void vop2_setup_cluster_alpha(struct vop2 *vop2, struct vop2_cluster *clu
 	struct vop2_plane_state *sub_vpstate;
 	struct vop2_plane_state *top_win_vpstate;
 	struct vop2_plane_state *bottom_win_vpstate;
-	bool src_pixel_alpha_en = false;
+	bool src_pixel_alpha_en = false, dst_pixel_alpha_en = false;
 	u16 src_glb_alpha_val = 0xff, dst_glb_alpha_val = 0xff;
-	bool premulti_en = false;
+	bool src_win_premulti_en = true, dst_win_premulti_en = true;
 	bool swap = false;
 
 	if (!sub_win) {
@@ -10234,22 +11718,38 @@ static void vop2_setup_cluster_alpha(struct vop2 *vop2, struct vop2_cluster *clu
 		fb = top_win_vpstate->base.fb;
 		if (!fb)
 			return;
-		if (top_win_vpstate->base.pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
-			premulti_en = true;
+		if (top_win_vpstate->base.pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+		    top_win_vpstate->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+			src_win_premulti_en = true;
 		else
-			premulti_en = false;
+			src_win_premulti_en = false;
 		src_pixel_alpha_en = is_alpha_support(fb->format->format);
 	}
 	fb = bottom_win_vpstate->base.fb;
 	if (!fb)
 		return;
-	alpha_config.src_premulti_en = premulti_en;
-	alpha_config.dst_premulti_en = false;
+	dst_pixel_alpha_en = is_alpha_support(fb->format->format);
+
+	if (bottom_win_vpstate->base.pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+	    bottom_win_vpstate->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+		dst_win_premulti_en = true;
+	else
+		dst_win_premulti_en = false;
+
+	alpha_config.src_premulti_en = src_win_premulti_en;
+	/* Cluster dst color need todo Cd * Ad0 and become premulti alpha data to next mix */
+	alpha_config.dst_premulti_en = false;/* always transfer to premulti alpha */
 	alpha_config.src_pixel_alpha_en = src_pixel_alpha_en;
-	alpha_config.dst_pixel_alpha_en = true; /* alpha value need transfer to next mix */
+	alpha_config.dst_pixel_alpha_en = dst_pixel_alpha_en; /* alpha value need transfer to next mix */
 	alpha_config.src_glb_alpha_value = src_glb_alpha_val;
 	alpha_config.dst_glb_alpha_value = dst_glb_alpha_val;
 	vop2_parse_alpha(&alpha_config, &alpha);
+
+	/* non premulti pixel alpha and global need to do Cd * Ad0, Ad0 = pixel * global >> 8 */
+	if (!dst_win_premulti_en && dst_pixel_alpha_en)
+		alpha.dst_color_ctrl.bits.blend_mode = ALPHA_PER_PIX_GLOBAL;
+	else/* global need to do Cd * Ad0, Ad0 = global */
+		alpha.dst_color_ctrl.bits.blend_mode = ALPHA_GLOBAL;
 
 	alpha.src_color_ctrl.bits.src_dst_swap = swap;
 	vop2_writel(vop2, src_color_ctrl_offset, alpha.src_color_ctrl.val);
@@ -10279,7 +11779,7 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 	int mixer_id;
 	int phys_id;
 	uint32_t offset;
-	int i;
+	int i, begin_layer = 0;
 	bool bottom_layer_alpha_en = false;
 	u32 dst_global_alpha = 0xff;
 
@@ -10304,7 +11804,8 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 			 */
 			bottom_layer_alpha_en = true;
 			dst_global_alpha = vpstate->global_alpha;
-			if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+			if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+			    pstate->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
 				premulti_en = 1;
 			else
 				premulti_en = 0;
@@ -10319,8 +11820,24 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 	    vp->hdr10_at_splice_mode && vp->id == 0)
 		mixer_id++;/* fixed path for rk3588: layer1 -> hdr10_1 */
 
+	/*
+	 * vp0 begin from mix0, mix0 input is layer0 and layer1, we need to use
+	 * layer1 format to config mix0, the layer0 alpha[bottom_layer_alpha_en is true],
+	 * will use the following formulas: Cd = Cs + (1 - As) * Cd * Agd to do overlay;
+	 * vp1/2/3 layer0 will enter first mix src layer, so we need to init it.
+	 *
+	 * rk3588 hdr splice mode, vp1 hdr layer will be insert to layer1[vp0],
+	 * so we need to ignore layer0 and begin from layer1 to config mix for vp1.
+	 */
+	if (vp->id == 0 || vp->hdr10_at_splice_mode)
+		begin_layer = 1;
+
+	/* dovi core1 base layer and enhance layer no need to do overlay */
+	if (vop2_is_dovi_mode(vp))
+		begin_layer = 2;
+
 	alpha_config.dst_pixel_alpha_en = true; /* alpha value need transfer to next mix */
-	for (i = 1; i < vp->nr_layers; i++) {
+	for (i = begin_layer; i < vp->nr_layers; i++) {
 		zpos = &vop2_zpos[i];
 		win = vop2_find_win_by_phys_id(vop2, zpos->win_phys_id);
 		if (win->splice_mode_right)
@@ -10330,14 +11847,15 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 
 		vpstate = to_vop2_plane_state(pstate);
 		fb = pstate->fb;
-		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+		    pstate->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
 			premulti_en = 1;
 		else
 			premulti_en = 0;
 		pixel_alpha_en = is_alpha_support(fb->format->format);
 
 		alpha_config.src_premulti_en = premulti_en;
-		if (bottom_layer_alpha_en && i == 1) {
+		if (bottom_layer_alpha_en && i == begin_layer && vp->id == 0) {/* Cd = Cs + (1 - As) * Cd * Agd */
 			/**
 			 * The data from cluster mix is always premultiplied alpha;
 			 * cluster layer or esmart layer[premulti_en = 1]
@@ -10366,6 +11884,13 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 		}
 		vop2_parse_alpha(&alpha_config, &alpha);
 
+		/*
+		 * The first UI enter dovi core2 no need to do alpha blending, but
+		 * the alpha value need to transfer to next mix and enter core2.
+		 */
+		if (vop2_is_dovi_mode(vp) && i == begin_layer)
+			alpha.src_color_ctrl.bits.alpha_en = false;
+
 		offset = (mixer_id + i - 1) * 0x10;
 		vop2_writel(vop2, src_color_ctrl_offset + offset, alpha.src_color_ctrl.val);
 		vop2_writel(vop2, dst_color_ctrl_offset + offset, alpha.dst_color_ctrl.val);
@@ -10373,7 +11898,7 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 		vop2_writel(vop2, dst_alpha_ctrl_offset + offset, alpha.dst_alpha_ctrl.val);
 	}
 
-	if (bottom_layer_alpha_en || vp->hdr_en) {
+	if (bottom_layer_alpha_en || vp->hdr_en || (vop2_is_dovi_mode(vp) && vp->nr_layers > 1)) {
 		/* Transfer pixel alpha to hdr mix */
 		alpha_config.src_premulti_en = premulti_en;
 		alpha_config.dst_premulti_en = true;
@@ -10381,6 +11906,16 @@ static void vop2_setup_alpha(struct vop2_video_port *vp,
 		alpha_config.src_glb_alpha_value = 0xff;
 		alpha_config.dst_glb_alpha_value = 0xff;
 		vop2_parse_alpha(&alpha_config, &alpha);
+		if (vop2_is_dovi_mode(vp)) {
+			/* dovi core2 output must be no pre mul alpha
+			 * color_mode = ALPHA_SRC_NO_PRE_MUL && factor_mode = ALPHA_ONE is
+			 * roughly equal to color_mode = ALPHA_SRC_PRE_MUL && factor_mode = ALPHA_NO_SATURATION,
+			 * but the secondary is more correctly.
+			 */
+			alpha.src_color_ctrl.bits.color_mode = ALPHA_SRC_PRE_MUL;
+			alpha.src_color_ctrl.bits.factor_mode = ALPHA_SRC_GLOBAL;
+			alpha.src_color_ctrl.bits.alpha_cal_mode = ALPHA_NO_SATURATION;
+		}
 
 		VOP_MODULE_SET(vop2, vp, hdr_src_color_ctrl,
 			       alpha.src_color_ctrl.val);
@@ -10454,7 +11989,8 @@ static void rk3576_extra_alpha(struct vop2_video_port *vp, const struct vop2_zpo
 		pstate = extra_win->base.state;
 		vpstate = to_vop2_plane_state(pstate);
 		fb = pstate->fb;
-		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+		    pstate->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
 			alpha_config.src_premulti_en = 1;
 		else
 			alpha_config.src_premulti_en = 0;
@@ -10487,9 +12023,10 @@ static void rk3576_extra_alpha(struct vop2_video_port *vp, const struct vop2_zpo
 		vop2_writel(vop2, src_alpha_ctrl_offset, alpha.src_alpha_ctrl.val);
 		vop2_writel(vop2, dst_alpha_ctrl_offset, alpha.dst_alpha_ctrl.val);
 
-		vop2_writel(vop2, 0x500, 1);/* enable port0_extra_alpha_en */
+		VOP_MODULE_SET(vop2, vp, port_extra_en, 1);/* enable port0_extra_alpha_en */
 	} else {
-		alpha_config.dst_pixel_alpha_en = false;
+		/* alpha value need transfer to next mix, and the data from last mix is at bottom layer */
+		alpha_config.dst_pixel_alpha_en = true;
 		alpha_config.dst_premulti_en = false;
 		alpha_config.src_pixel_alpha_en = false;
 		alpha_config.src_glb_alpha_value =  0xff;
@@ -10507,8 +12044,62 @@ static void rk3576_extra_alpha(struct vop2_video_port *vp, const struct vop2_zpo
 		vop2_writel(vop2, dst_color_ctrl_offset, alpha.dst_color_ctrl.val);
 		vop2_writel(vop2, src_alpha_ctrl_offset, alpha.src_alpha_ctrl.val);
 		vop2_writel(vop2, dst_alpha_ctrl_offset, alpha.dst_alpha_ctrl.val);
-		vop2_writel(vop2, 0x500, 0);/* disable port0_extra_alpha_en */
+		VOP_MODULE_SET(vop2, vp, port_extra_en, 0);/* disable port0_extra_alpha_en */
 	}
+}
+
+static void rk3572_cursor_alpha(struct vop2_video_port *vp,
+				const struct vop2_zpos *vop2_zpos)
+{
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop3_ovl_regs *ovl_regs = vop2->data->vp[vp->id].ovl_regs;
+	uint32_t src_color_ctrl_offset = ovl_regs->cursor_mix_regs->src_color_ctrl.offset;
+	uint32_t dst_color_ctrl_offset = ovl_regs->cursor_mix_regs->dst_color_ctrl.offset;
+	uint32_t src_alpha_ctrl_offset = ovl_regs->cursor_mix_regs->src_alpha_ctrl.offset;
+	uint32_t dst_alpha_ctrl_offset = ovl_regs->cursor_mix_regs->dst_alpha_ctrl.offset;
+	const struct vop2_zpos *zpos;
+	struct vop2_plane_state *vpstate;
+	struct vop2_alpha_config alpha_config;
+	struct vop2_alpha alpha;
+	struct vop2_win *win;
+	struct drm_plane_state *pstate;
+	struct drm_framebuffer *fb;
+	int premulti_en = 1;
+	int pixel_alpha_en = 1;
+
+	zpos = &vop2_zpos[vp->nr_layers - 1];/* top layer */
+	win = vop2_find_win_by_phys_id(vop2, zpos->win_phys_id);
+	if (win && vop2_cursor_window(win)) {
+		pstate = win->base.state;
+		vpstate = to_vop2_plane_state(pstate);
+		fb = pstate->fb;
+		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+		    pstate->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+			premulti_en = 1;
+		else
+			premulti_en = 0;
+		pixel_alpha_en = is_alpha_support(fb->format->format);
+
+		alpha_config.src_premulti_en = premulti_en;
+		alpha_config.dst_premulti_en = true;
+		alpha_config.src_pixel_alpha_en = pixel_alpha_en;
+		alpha_config.dst_pixel_alpha_en = true;
+		alpha_config.src_glb_alpha_value = vpstate->global_alpha;
+		alpha_config.dst_glb_alpha_value = 0xff;
+	} else {
+		alpha_config.src_premulti_en = true;
+		alpha_config.dst_premulti_en = true;
+		alpha_config.src_pixel_alpha_en = false;
+		alpha_config.dst_pixel_alpha_en = true;
+		alpha_config.src_glb_alpha_value = 0xff;
+		alpha_config.dst_glb_alpha_value = 0xff;
+	}
+	vop2_parse_alpha(&alpha_config, &alpha);
+
+	vop2_writel(vop2, src_color_ctrl_offset, alpha.src_color_ctrl.val);
+	vop2_writel(vop2, dst_color_ctrl_offset, alpha.dst_color_ctrl.val);
+	vop2_writel(vop2, src_alpha_ctrl_offset, alpha.src_alpha_ctrl.val);
+	vop2_writel(vop2, dst_alpha_ctrl_offset, alpha.dst_alpha_ctrl.val);
 }
 
 static void vop3_setup_alpha(struct vop2_video_port *vp,
@@ -10521,79 +12112,105 @@ static void vop3_setup_alpha(struct vop2_video_port *vp,
 	uint32_t dst_color_ctrl_offset = ovl_regs->layer_mix_regs->dst_color_ctrl.offset;
 	uint32_t src_alpha_ctrl_offset = ovl_regs->layer_mix_regs->src_alpha_ctrl.offset;
 	uint32_t dst_alpha_ctrl_offset = ovl_regs->layer_mix_regs->dst_alpha_ctrl.offset;
-	unsigned long win_mask = vp->win_mask;
 	const struct vop2_zpos *zpos;
 	struct vop2_plane_state *vpstate;
 	struct vop2_alpha_config alpha_config;
 	union vop2_bg_alpha_ctrl bg_alpha_ctrl;
 	struct vop2_alpha alpha;
-	struct vop2_win *win;
+	struct vop2_win *win, *bottom_win;
 	struct drm_plane_state *pstate;
 	struct drm_framebuffer *fb;
 	int pixel_alpha_en;
-	int premulti_en = 1;
-	int phys_id;
+	int premulti_en = 1, bottom_layer_premulti_en = 1;
 	uint32_t offset;
 	int i;
 	bool bottom_layer_alpha_en = false;
-	u32 dst_global_alpha = 0xff;
+	bool bottom_layer_pixel_alpha_en = false;
+	bool bottom_layer_global_alpha_en = false;
+	u32 bottom_layer_global_alpha = 0xff;
+	uint8_t cursor_mix = 0;
+	uint8_t nr_layers;
 
-	for_each_set_bit(phys_id, &win_mask, ROCKCHIP_MAX_LAYER) {
-		win = vop2_find_win_by_phys_id(vop2, phys_id);
-		pstate = win->base.state;
-		vpstate = to_vop2_plane_state(pstate);
+	zpos = &vop2_zpos[0];
+	win = vop2_find_win_by_phys_id(vop2, zpos->win_phys_id);
+	pstate = win->base.state;
+	vpstate = to_vop2_plane_state(pstate);
+	fb = pstate->fb;
+	bottom_layer_pixel_alpha_en = fb->format->has_alpha || vop2_cluster_window(win);
+	bottom_layer_global_alpha_en = vpstate->global_alpha != 0xff;
+	bottom_layer_alpha_en = bottom_layer_pixel_alpha_en || bottom_layer_global_alpha_en;
 
-		if (!vop2_plane_active(pstate))
-			continue;
-
-		if (vpstate->zpos == 0 && vpstate->global_alpha != 0xff &&
-		    !vop2_cluster_window(win)) {
-			/*
-			 * If bottom layer have global alpha effect [except cluster layer,
-			 * because cluster have deal with bottom layer global alpha value
-			 * at cluster mix], bottom layer mix need deal with global alpha.
-			 */
-			bottom_layer_alpha_en = true;
-			dst_global_alpha = vpstate->global_alpha;
-			if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
-				premulti_en = 1;
-			else
-				premulti_en = 0;
-
-			break;
-		}
+	if (bottom_layer_alpha_en) {
+		/* bottom layer alpha need to be dealt at hdr mix or bg mix */
+		if (!vop2_cluster_window(win))
+			bottom_layer_global_alpha = vpstate->global_alpha;
+		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+		    pstate->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+			bottom_layer_premulti_en = 1;
+		else
+			bottom_layer_premulti_en = 0;
+	}
+	bottom_win = win;
+	if (vp_data->feature & VOP_FEATURE_HW_CURSOR) {
+		zpos = &vop2_zpos[vp->nr_layers - 1];/* top layer */
+		win = vop2_find_win_by_phys_id(vop2, zpos->win_phys_id);
+		if (vop2_cursor_window(win))
+			cursor_mix = 1;
 	}
 
 	alpha_config.dst_pixel_alpha_en = true; /* alpha value need transfer to next mix */
-	for (i = 1; i < vp->nr_layers; i++) {
+	/*
+	 * The cursor layer always stays on top of all other layers. No matter
+	 * how many layers there are or whether all layer-mix paths are in use,
+	 * the cursor mix is applied last.
+	 */
+	nr_layers = vp->nr_layers - cursor_mix;
+	for (i = 1; i < nr_layers; i++) {
 		zpos = &vop2_zpos[i];
 		win = vop2_find_win_by_phys_id(vop2, zpos->win_phys_id);
 		pstate = win->base.state;
 		vpstate = to_vop2_plane_state(pstate);
 		fb = pstate->fb;
-		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+		if (pstate->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ||
+		    pstate->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
 			premulti_en = 1;
 		else
 			premulti_en = 0;
 		pixel_alpha_en = is_alpha_support(fb->format->format);
 
 		alpha_config.src_premulti_en = premulti_en;
-		if (bottom_layer_alpha_en && i == 1) {
-			/**
-			 * The data from cluster mix is always premultiplied alpha;
-			 * cluster layer or esmart layer[premulti_en = 1]
-			 *	Cd = Cs + (1 - As) * Cd * Agd
-			 * esmart layer[premulti_en = 0]
-			 *	Cd = As * Cs + (1 - As) * Cd * Agd
-			 **/
-			if (vop2_cluster_window(win))
+		if (i == 1) {
+			/* The src data from cluster mix is always premulti pixel-alpha,
+			 * cluster global alpha is dealt by cluter mix and change to pixel alpha,
+			 * transfer to layer0 mix. so layer0 src global alpha is 0xff;
+			 * The src data from esmart may be [pixel alpha] * [global * alpha].
+			 *
+			 * The dst data from cluster mix is always premulti pixel-alpha,
+			 * The dst data from esmart, non premulti pixel alpha and global need to do
+			 * Cd * Ad0, and transfer premulti pixel alpha data to next mix.
+			 */
+			if (vop2_cluster_window(win)) {
 				alpha_config.src_premulti_en = true;
-			alpha_config.dst_premulti_en = false;
+				alpha_config.src_glb_alpha_value = 0xff;
+			} else {
+				alpha_config.src_premulti_en = premulti_en;
+				alpha_config.src_glb_alpha_value = vpstate->global_alpha;
+			}
 			alpha_config.src_pixel_alpha_en = pixel_alpha_en;
-			alpha_config.src_glb_alpha_value =  vpstate->global_alpha;
-			alpha_config.dst_glb_alpha_value = dst_global_alpha;
-		} else if (vop2_cluster_window(win)) {/* Mix output data only have pixel alpha */
-			/* The data from cluster mix is always premultiplied alpha */
+
+			if (vop2_cluster_window(bottom_win)) {
+				alpha_config.dst_premulti_en = true;
+				alpha_config.dst_glb_alpha_value = 0xff;
+			} else {
+				/*
+				 * layer0 dst color need todo Cd * Ad0 and become
+				 * premulti alpha data to next mix
+				 */
+				alpha_config.dst_premulti_en = false;
+				alpha_config.dst_glb_alpha_value = bottom_layer_global_alpha;
+			}
+		} else if (vop2_cluster_window(win)) {
+			/* The data from cluster mix is always premultiplied pixel alpha data */
 			alpha_config.src_premulti_en = true;
 			alpha_config.dst_premulti_en = true;
 			alpha_config.src_pixel_alpha_en = true;
@@ -10607,11 +12224,44 @@ static void vop3_setup_alpha(struct vop2_video_port *vp,
 		}
 		vop2_parse_alpha(&alpha_config, &alpha);
 
+		if (i == 1) {
+			/*
+			 * non premulti pixel alpha and global need to do Cd * Ad0,
+			 * Ad0 = pixel * global >> 8
+			 */
+			if (bottom_layer_pixel_alpha_en == true && bottom_layer_premulti_en == false)
+				alpha.dst_color_ctrl.bits.blend_mode = ALPHA_PER_PIX_GLOBAL;
+			else/* global need to do Cd * Ad0, Ad0 = global */
+				alpha.dst_color_ctrl.bits.blend_mode = ALPHA_GLOBAL;
+		}
+
 		offset = (i - 1) * 0x10;
 		vop2_writel(vop2, src_color_ctrl_offset + offset, alpha.src_color_ctrl.val);
 		vop2_writel(vop2, dst_color_ctrl_offset + offset, alpha.dst_color_ctrl.val);
 		vop2_writel(vop2, src_alpha_ctrl_offset + offset, alpha.src_alpha_ctrl.val);
 		vop2_writel(vop2, dst_alpha_ctrl_offset + offset, alpha.dst_alpha_ctrl.val);
+	}
+
+	/* To deal with bottom_layer_global_alpha when only have one esmart layer at
+	 * bottom layer. And the cluster global alpha is processed by cluster mix.
+	 */
+	if (vp->nr_layers == 1) {
+		zpos = &vop2_zpos[0];
+		win = vop2_find_win_by_phys_id(vop2, zpos->win_phys_id);
+		if (!vop2_cluster_window(win) && (bottom_layer_global_alpha != 0xff)) {
+			alpha_config.src_premulti_en = true;
+			alpha_config.dst_premulti_en = false;
+			alpha_config.src_pixel_alpha_en = true;
+			alpha_config.src_glb_alpha_value = 0xff;
+			alpha_config.dst_glb_alpha_value = bottom_layer_global_alpha;
+			vop2_parse_alpha(&alpha_config, &alpha);
+			offset = (i - 1) * 0x10;
+			vop2_writel(vop2, src_color_ctrl_offset + offset, alpha.src_color_ctrl.val);
+			vop2_writel(vop2, dst_color_ctrl_offset + offset, alpha.dst_color_ctrl.val);
+			vop2_writel(vop2, src_alpha_ctrl_offset + offset, alpha.src_alpha_ctrl.val);
+			vop2_writel(vop2, dst_alpha_ctrl_offset + offset, alpha.dst_alpha_ctrl.val);
+			i++;
+		}
 	}
 
 	/* Transfer pixel alpha value to next mix */
@@ -10622,7 +12272,8 @@ static void vop3_setup_alpha(struct vop2_video_port *vp,
 	alpha_config.dst_glb_alpha_value = 0xff;
 	vop2_parse_alpha(&alpha_config, &alpha);
 
-	for (; i < vop2->data->nr_layers; i++) {
+	nr_layers = vop2->data->nr_layers - cursor_mix;
+	for (; i < nr_layers; i++) {
 		offset = (i - 1) * 0x10;
 
 		vop2_writel(vop2, src_color_ctrl_offset + offset, alpha.src_color_ctrl.val);
@@ -10630,6 +12281,10 @@ static void vop3_setup_alpha(struct vop2_video_port *vp,
 		vop2_writel(vop2, src_alpha_ctrl_offset + offset, alpha.src_alpha_ctrl.val);
 		vop2_writel(vop2, dst_alpha_ctrl_offset + offset, alpha.dst_alpha_ctrl.val);
 	}
+
+	if (vp_data->feature & VOP_FEATURE_HW_CURSOR)
+		rk3572_cursor_alpha(vp, vop2_zpos);
+
 
 	if (vp_data->feature & (VOP_FEATURE_HDR10 | VOP_FEATURE_VIVID_HDR)) {
 		src_color_ctrl_offset = ovl_regs->hdr_mix_regs->src_color_ctrl.offset;
@@ -10658,11 +12313,21 @@ static void vop3_setup_alpha(struct vop2_video_port *vp,
 		}
 	}
 
-	bg_alpha_ctrl.bits.alpha_en = 0;
-	VOP_MODULE_SET(vop2, vp, bg_mix_ctrl, bg_alpha_ctrl.val);
-
 	if (vop2->version == VOP_VERSION_RK3576 && vp->id == 0)
 		rk3576_extra_alpha(vp, vop2_zpos);
+
+	if (bottom_layer_alpha_en) {
+		bool premulti_en = bottom_layer_premulti_en ?
+					ALPHA_SRC_PRE_MUL : ALPHA_SRC_NO_PRE_MUL;
+
+		bg_alpha_ctrl.bits.alpha_en = 1;
+		bg_alpha_ctrl.bits.alpha_mode = 1;
+		bg_alpha_ctrl.bits.alpha_pre_mul = premulti_en;
+	} else {
+		bg_alpha_ctrl.bits.alpha_en = 0;
+	}
+
+	VOP_MODULE_SET(vop2, vp, bg_mix_ctrl, bg_alpha_ctrl.val);
 }
 
 static u32 vop2_layer_cfg_update(struct vop2_layer *layer, u32 old_layer_cfg, u8 win_layer_id)
@@ -10692,6 +12357,13 @@ static u16 vop2_calc_bg_ovl_and_port_mux(struct vop2_video_port *vp)
 				used_layers += 1;
 			if (vop2->vps[0].hdr10_at_splice_mode && i == 1)
 				used_layers -= 1;
+			/*
+			 * At RK3588 dovi mode, layer1 always used by enhance layer,
+			 * so the used_layers at least 3 layers, include:
+			 * base layer[video], enhance layer[reserved] and UI layer.
+			 */
+			if (vop2_is_dovi_mode(prev_vp) && used_layers < 3)
+				used_layers++;
 		}
 		/*
 		 * when a window move from vp0 to vp1, or vp0 to vp2,
@@ -10857,10 +12529,18 @@ static void vop3_setup_layer_sel_for_vp(struct vop2_video_port *vp,
 	struct vop2_win *win;
 	u32 layer_sel = 0;
 	u8 layer_sel_id;
-	u8 layer_sel_none = 0xff;
+	u8 layer_sel_none = 0xf;
 	int i;
+	int nr_layers = vop2->data->nr_layers;
 
-	for (i = 0; i < vop2->data->nr_layers; i++) {
+	if (vp->reserved_plane_phy_id != ROCKCHIP_VOP2_PHY_ID_INVALID) {
+		/* set reserved layer at the top layer */
+		nr_layers -= 1;
+		win = vop2_find_win_by_phys_id(vop2, vp->reserved_plane_phy_id);
+		layer_sel = win->layer_sel_id[vp->id] << nr_layers * 4;
+	}
+
+	for (i = 0; i < nr_layers; i++) {
 		layer_sel_id = layer_sel_none;
 		if (i < vp->nr_layers) {
 			zpos = &vop2_zpos[i];
@@ -10894,9 +12574,9 @@ static void vop2_setup_dly_for_vp(struct vop2_video_port *vp)
 	struct drm_crtc *crtc = &vp->rockchip_crtc.crtc;
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 	struct drm_display_mode *adjusted_mode = &crtc->state->adjusted_mode;
-	u16 hsync_len = adjusted_mode->crtc_hsync_end - adjusted_mode->crtc_hsync_start;
-	u16 hdisplay = adjusted_mode->crtc_hdisplay;
 	u32 bg_dly = vp_data->pre_scan_max_dly[0];
+	u16 hsync_len;
+	u16 hdisplay;
 	u32 pre_scan_dly;
 
 	if (vp_data->hdr_table)  {
@@ -10921,9 +12601,9 @@ static void vop2_setup_dly_for_vp(struct vop2_video_port *vp)
 	if (vp->splice_mode_right) {
 		vcstate = to_rockchip_crtc_state(left_vp->rockchip_crtc.crtc.state);
 		adjusted_mode = &left_vp->rockchip_crtc.crtc.state->adjusted_mode;
-		hsync_len = adjusted_mode->crtc_hsync_end - adjusted_mode->crtc_hsync_start;
-		hdisplay = adjusted_mode->crtc_hdisplay;
 	}
+	hsync_len = adjusted_mode->crtc_hsync_end - adjusted_mode->crtc_hsync_start;
+	hdisplay = adjusted_mode->crtc_hdisplay;
 
 	/*
 	 * splice mode: hdisplay must roundup as 4 pixel,
@@ -10940,6 +12620,12 @@ static void vop2_setup_dly_for_vp(struct vop2_video_port *vp)
 	pre_scan_dly = (pre_scan_dly << 16) | hsync_len;
 
 	VOP_MODULE_SET(vop2, vp, bg_dly, bg_dly);
+	/* Disable bg bottom overlay */
+	if (vop2_is_dovi_mode(vp)) {
+		VOP_MODULE_SET(vop2, vp, dp_line_end_mode, 1);
+		VOP_MODULE_SET(vop2, vp, dp_bg_bottom_disable, 1);
+	}
+	/* will be rewrite at dovi_mode_config when at dovi mode */
 	VOP_MODULE_SET(vop2, vp, pre_scan_htiming, pre_scan_dly);
 }
 
@@ -10973,6 +12659,18 @@ static void vop2_setup_dly_for_window(struct vop2_video_port *vp, const struct v
 		} else if (vp->hdr_in && vp->hdr_out && vpstate->hdr_in) {
 			dly = win->dly[VOP2_DLY_MODE_HIHO_H];
 			dly -= vp->bg_ovl_dly;
+		} else if (vop2_is_dovi_mode(vp)) {
+			if (vp->dovi_hdr_in) {
+				if (vpstate->dovi_input_type)
+					dly = win->dly[VOP2_DLY_MODE_DOVI_IN_CORE1];
+				else
+					dly = win->dly[VOP2_DLY_MODE_DOVI_IN_CORE2];
+			} else {
+				if (vpstate->dovi_input_type)
+					dly = win->dly[VOP2_DLY_MODE_NONDOVI_IN_CORE1];
+				else
+					dly = win->dly[VOP2_DLY_MODE_NONDOVI_IN_CORE2];
+			}
 		} else {
 			dly = win->dly[VOP2_DLY_MODE_DEFAULT];
 		}
@@ -11026,34 +12724,124 @@ out:
 	kfree(vop2_zpos_splice_hdr);
 }
 
-static void vop2_crtc_update_vrr(struct drm_crtc *crtc)
+static struct clk *vop2_get_switch_dclk(struct vop2_video_port *vp)
+{
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
+	struct vop2_video_port *dclk_switch_vp;
+	uint32_t dclk_switch_id;
+
+	if (!vp_data->dclk_switch_id)
+		return NULL;
+
+	dclk_switch_id = ffs(vp_data->dclk_switch_id) - 1;
+	if (dclk_switch_id >= vop2_data->nr_vps || dclk_switch_id >= ARRAY_SIZE(vop2->vps))
+		return NULL;
+	dclk_switch_vp = &vop2->vps[dclk_switch_id];
+
+	return dclk_switch_vp->dclk;
+}
+
+static void vop2_crtc_dclk_seamless_switch(struct drm_crtc *crtc)
 {
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
 	struct drm_display_mode *adjust_mode = &crtc->state->adjusted_mode;
-
+	struct vop2_clk *dclk;
+	char clk_name[32];
+	unsigned int dclk_src;
 	unsigned int vrefresh;
-	unsigned int new_vtotal, vfp, new_vfp;
+	u64 dclk_rate;
+	int ret;
 
-	if (!vp->refresh_rate_change)
-		return;
+	DRM_DEV_INFO(vop2->dev, "change refresh rate by changing dclk\n");
 
-	if (!vcstate->min_refresh_rate || !vcstate->max_refresh_rate)
-		return;
+	if (!vp->dclk_switch) {
+		vp->dclk_switch = vop2_get_switch_dclk(vp);
+		if (!vp->dclk_switch)
+			return;
+	}
 
-	if (vcstate->request_refresh_rate < vcstate->min_refresh_rate ||
-	    vcstate->request_refresh_rate > vcstate->max_refresh_rate) {
-		DRM_ERROR("invalid rate:%d\n", vcstate->request_refresh_rate);
+	dclk_src = VOP_MODULE_GET(vop2, vp, dclk_src_sel);
+
+	snprintf(clk_name, sizeof(clk_name), "dclk%d", vp->id);
+	dclk = vop2_clk_get(vop2, clk_name);
+	if (!dclk) {
+		DRM_DEV_INFO(vop2->dev, "can't find dclk%d\n", vp->id);
 		return;
 	}
 
 	vrefresh = drm_mode_vrefresh(adjust_mode);
+	DRM_DEV_INFO(vop2->dev, "origin fresh rate:%u, request fresh rate:%u\n",
+		     vrefresh, vcstate->request_refresh_rate);
 
-	/* calculate new vfp for new refresh rate */
-	new_vtotal = adjust_mode->vtotal * vrefresh / vcstate->request_refresh_rate;
-	vfp = adjust_mode->vsync_start -  adjust_mode->vdisplay;
-	new_vfp = vfp + new_vtotal - adjust_mode->vtotal;
+	if (vp->loader_protect && !dclk->rate)
+		dclk->rate = clk_get_rate(vp->dclk);
+
+	if (!vp->dclk_switch_enabled) {
+		vp->dclk_switch_enabled = true;
+		ret = clk_prepare_enable(vp->dclk_switch);
+		if (ret < 0)
+			DRM_DEV_ERROR(vop2->dev, "failed to enable dclk switch %d\n", ret);
+	}
+
+	dclk_rate = (unsigned long long)dclk->rate * vcstate->request_refresh_rate;
+	do_div(dclk_rate, vrefresh);
+
+	DRM_DEV_INFO(vop2->dev, "origin dclk rate:%lu, request dclk rate:%llu\n",
+		     dclk->rate, dclk_rate);
+	if (dclk_rate > (VOP2_MAX_DCLK_RATE * 1000))
+		return;
+
+	if (dclk_src) {
+		rockchip_drm_dclk_set_rate(vop2->version, vp->dclk, dclk_rate);
+		DRM_DEV_INFO(vop2->dev, "set %s to %llu, get %lu\n",
+			     __clk_get_name(vp->dclk), dclk_rate, clk_get_rate(vp->dclk));
+	} else {
+		rockchip_drm_dclk_set_rate(vop2->version, vp->dclk_switch, dclk_rate);
+		DRM_DEV_INFO(vop2->dev, "set %s to %llu, get %lu\n",
+			     __clk_get_name(vp->dclk_switch), dclk_rate,
+			     clk_get_rate(vp->dclk_switch));
+	}
+
+	VOP_MODULE_SET(vop2, vp, dclk_src_sel, dclk_src ? 0 : 1);
+}
+
+static void vop2_crtc_hfp_seamless_switch(struct drm_crtc *crtc)
+{
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct drm_display_mode *adjust_mode = &crtc->state->adjusted_mode;
+	u32 hsync_len;
+	unsigned int vrefresh;
+	unsigned int new_htotal, hfp, new_hfp;
+
+	DRM_DEV_INFO(vop2->dev, "change refresh rate by changing hfp\n");
+	vrefresh = drm_mode_vrefresh(adjust_mode);
+
+	/* calculate new hfp for new refresh rate */
+	new_htotal = adjust_mode->htotal * vrefresh / vcstate->request_refresh_rate;
+	hfp = adjust_mode->hsync_start -  adjust_mode->hdisplay;
+	new_hfp = hfp + new_htotal - adjust_mode->htotal;
+
+	DRM_DEV_INFO(vop2->dev, "origin fresh rate:%u, request fresh rate:%u\n",
+		     vrefresh, vcstate->request_refresh_rate);
+	DRM_DEV_INFO(vop2->dev, "origin hfp:%u, request hfp:%u\n", hfp, new_hfp);
+	/* config vop2 htotal register */
+	hsync_len = VOP_MODULE_GET(vop2, vp, htotal_pw) & 0xffff;
+	VOP_MODULE_SET(vop2, vp, htotal_pw, (new_htotal << 16) | hsync_len);
+}
+
+static void
+vop2_crtc_update_vrr_timing(struct drm_crtc *crtc, unsigned int new_vtotal, unsigned int new_vfp)
+{
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct drm_display_mode *adjust_mode = &crtc->state->adjusted_mode;
 
 	/* config vop2 vtotal register */
 	VOP_MODULE_SET(vop2, vp, dsp_vtotal, new_vtotal);
@@ -11073,6 +12861,106 @@ static void vop2_crtc_update_vrr(struct drm_crtc *crtc)
 
 	/* config all connectors attach to this crtc */
 	rockchip_connector_update_vfp_for_vrr(crtc, adjust_mode, new_vfp);
+}
+
+static void vop2_crtc_vfp_seamless_switch(struct drm_crtc *crtc)
+{
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct drm_display_mode *adjust_mode = &crtc->state->adjusted_mode;
+	struct rockchip_hdmi_vrr_state *hdmi_vrr = &vcstate->hdmi_vrr;
+	unsigned int vrefresh, vrefresh_khz;
+	unsigned int new_vtotal, vfp, new_vfp;
+	u8 brr_vic;
+
+	DRM_DEV_DEBUG(vop2->dev, "change refresh rate by changing vfp\n");
+	/*
+	 * If next_tfr_val is no zero, current mode is hdmi qms-vrr.
+	 * If next_tfr_val is 0, it indicates that current mode is hdmi
+	 * gaming-vrr/fva, or eDP/DSI vrr.
+	 */
+	if (hdmi_vrr->next_tfr_val) {
+		brr_vic = drm_match_cea_mode(adjust_mode);
+		if (!brr_vic) {
+			DRM_ERROR("qms vrr can't support resolution:\n");
+			DRM_ERROR(DRM_MODE_FMT "\n", DRM_MODE_ARG(adjust_mode));
+			return;
+		}
+
+		vrefresh_khz = rockchip_hdmi_vrr_tfr_match_to_vrefresh(hdmi_vrr->next_tfr_val);
+		if (!vrefresh_khz) {
+			DRM_ERROR("qms vrr unsupported tfr:%d\n", hdmi_vrr->next_tfr_val);
+			return;
+		}
+
+		hdmi_vrr->mconst_val = rockchip_hdmi_vrr_get_vrrconf_mconst(brr_vic, vrefresh_khz);
+		if (!hdmi_vrr->mconst_val) {
+			DRM_ERROR("qms vrr can't find mconst_val\n");
+			return;
+		}
+
+		hdmi_vrr->vrr_frame_cnt = 0;
+		new_vtotal = rockchip_hdmi_vrr_calc_new_vtotal(hdmi_vrr->mconst_val,
+							       hdmi_vrr->vrr_frame_cnt);
+		if (!new_vtotal) {
+			DRM_ERROR("qms vrr invalid vtotal\n");
+			return;
+		}
+		hdmi_vrr->vrr_frame_cnt++;
+		vfp = adjust_mode->vsync_start - adjust_mode->vdisplay;
+		new_vfp = vfp + new_vtotal - adjust_mode->vtotal;
+		hdmi_vrr->refresh_rate_ready_to_change = false;
+	} else {
+		vrefresh = drm_mode_vrefresh(adjust_mode);
+
+		/* calculate new vfp for new refresh rate */
+		new_vtotal = adjust_mode->crtc_vtotal * vrefresh / vcstate->request_refresh_rate;
+		vfp = adjust_mode->crtc_vsync_start - adjust_mode->crtc_vdisplay;
+		new_vfp = vfp + new_vtotal - adjust_mode->crtc_vtotal;
+	}
+	vop2_crtc_update_vrr_timing(crtc, new_vtotal, new_vfp);
+}
+
+static void vop2_crtc_update_vrr(struct drm_crtc *crtc)
+{
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+
+	/*
+	 * In hdmi qms vrr scenarios, it is possible to switch
+	 * timing several frames after refresh rate is configured
+	 */
+	if (output_if_is_hdmi(vcstate->output_if)) {
+		if (!vcstate->hdmi_vrr.refresh_rate_ready_to_change)
+			return;
+	} else {
+		if (!vp->refresh_rate_change)
+			return;
+	}
+
+	if (!vcstate->min_refresh_rate || !vcstate->max_refresh_rate)
+		return;
+
+	if (vcstate->request_refresh_rate < vcstate->min_refresh_rate ||
+	    vcstate->request_refresh_rate > vcstate->max_refresh_rate) {
+		DRM_ERROR("invalid rate:%d\n", vcstate->request_refresh_rate);
+		return;
+	}
+
+	switch (vcstate->vrr_type) {
+	case ROCKCHIP_VRR_DCLK_MODE:
+		vop2_crtc_dclk_seamless_switch(crtc);
+		break;
+	case ROCKCHIP_VRR_HFP_MODE:
+		vop2_crtc_hfp_seamless_switch(crtc);
+		break;
+	case ROCKCHIP_VRR_VFP_MODE:
+		vop2_crtc_vfp_seamless_switch(crtc);
+		fallthrough;
+	default:
+		break;
+	}
 }
 
 static bool post_sharp_enabled(struct drm_crtc *crtc)
@@ -11096,6 +12984,83 @@ static bool post_sharp_enabled(struct drm_crtc *crtc)
 	}
 
 	return true;
+}
+
+static void vop2_crtc_update_zpos_for_dovi(struct drm_crtc *crtc, struct vop2_zpos *vop2_zpos)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	struct drm_plane *plane;
+	struct vop2_plane_state *vpstate;
+	bool has_base_layer = false;
+	uint8_t nr_layers = 0;
+
+	drm_atomic_crtc_for_each_plane(plane, crtc) {
+		vpstate = to_vop2_plane_state(plane->state);
+		if (vpstate->dovi_input_type == DOVI_BASE_LAYER)
+			has_base_layer = true;
+	}
+
+	/*
+	 * At RK3588 force DOVI mode[only have UI->coer2 and none base layer to core1]
+	 * the UI layer must from layer2 and connect to core2, so insert unused win to
+	 * layer0.
+	 */
+	if (vp->nr_layers == 1 && has_base_layer == false) {
+		struct vop2_zpos vop2_zpos0;
+		int phys_id, freed_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
+		int zpos0_phy_id = vop2_zpos[0].win_phys_id;
+		unsigned long win_mask = vp->win_mask;
+
+		/* find freed layer to core1 */
+		for_each_set_bit(phys_id, &win_mask, ROCKCHIP_MAX_LAYER) {
+			if (phys_id != zpos0_phy_id &&
+			    phys_id != vop2_data->dovi->enhance_layer_phy_id) {
+				freed_phy_id = phys_id;
+				break;
+			}
+		}
+		if (freed_phy_id == ROCKCHIP_VOP2_PHY_ID_INVALID) {
+			DRM_DEV_ERROR(vop2->dev, "Can't find freed phy id for dovi core1\n");
+			return;
+		}
+
+		memcpy(&vop2_zpos0, &vop2_zpos[0], sizeof(struct vop2_zpos));
+		vp->nr_layers++;
+		vop2_zpos[0].zpos = 0;
+		vop2_zpos[0].win_phys_id = freed_phy_id;
+
+		memcpy(&vop2_zpos[1], &vop2_zpos0, sizeof(struct vop2_zpos));
+		vop2_zpos[1].zpos = 1;
+	}
+	nr_layers = vp->nr_layers;
+
+	/*
+	 * At RK3588 dovi mode, the layer0 and layer1 is used for dovi layer,
+	 * layer0 for base layer, layer1 for enhance layer, the enhance layer
+	 * is option, but it's always occupy this layer, and the other layer
+	 * must be assigned from layer2, so copy the other layers to &vop_zpos[2].
+	 */
+	if (vp->nr_layers > 1) {
+		struct vop2_zpos *vop2_zpos_tmp;
+		int i = 0;
+
+		vop2_zpos_tmp = kmalloc_array(nr_layers - 1, sizeof(struct vop2_zpos), GFP_KERNEL);
+		if (!vop2_zpos_tmp)
+			return;
+
+		/* Insert esmart3 as core1 enhance layer to zpos1 */
+		memcpy(vop2_zpos_tmp, &vop2_zpos[1], (nr_layers - 1) * sizeof(struct vop2_zpos));
+		vp->nr_layers++;
+		vop2_zpos[1].zpos = 1;
+		vop2_zpos[1].win_phys_id = vop2_data->dovi->enhance_layer_phy_id;
+		memcpy(&vop2_zpos[2], vop2_zpos_tmp, (nr_layers - 1) * sizeof(struct vop2_zpos));
+		for (i = 0; i < nr_layers - 1; i++)
+			vop2_zpos[2 + i].zpos = 2 + i;
+
+		kfree(vop2_zpos_tmp);
+	}
 }
 
 static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_state *state)
@@ -11130,7 +13095,26 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 			goto out;
 	}
 
-	if (vop2->version == VOP_VERSION_RK3588)
+	/*
+	 * Avoid commit new plane time close to vsync at async mode, the
+	 * following case maybe lead to error:
+	 * vsync[1] -> update plane[2] -> config done[3] -> update plane[4] -> vsync[5]
+	 * If new vsync[5] insert step 4, only part of plane register complete,
+	 * this will lead to part of plane register take effect and lead to error.
+	 *
+	 * So we introduce this safeguard, when commit time exceeds 15/16 of a frame,
+	 * this commit will be postponed to the next frame.
+	 */
+	if (state->legacy_cursor_update) {
+		u16 vtotal = VOP_MODULE_GET(vop2, vp, dsp_vtotal);
+		u32 assigned_line = vtotal * 15 >> 4;
+		u32 current_line = vop2_read_vcnt(vp);
+
+		if (current_line > assigned_line)
+			vop2_wait_for_scan_timing_max_to_assigned_line(vp, current_line, assigned_line);
+	}
+
+	if (vop2->version == VOP_VERSION_RK3588 || vop2->version == VOP_VERSION_RK3576)
 		vop2_crtc_update_vrr(crtc);
 
 	/* Process cluster sub windows overlay. */
@@ -11180,7 +13164,7 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 		vop2_zpos[nr_layers].zpos = vpstate->zpos;
 		vop2_zpos[nr_layers].plane = plane;
 
-		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_OVERLAY, "%s active zpos:%d for vp%d from vp%d\n",
+		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_OVERLAY, "%s active zpos:%d for vp%d from vp%d",
 				 win->name, vpstate->zpos, vp->id, old_vp->id);
 		/* left and right win may have different number */
 		if (vcstate->splice_mode && vop2_zpos_splice) {
@@ -11214,12 +13198,17 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 	}
 	vp->hdr10_at_splice_mode = hdr10_at_splice_mode;
 
-	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_OVERLAY, "vp%d: %d windows, active layers %d\n",
+	vp->has_scale_down_layer = false;
+
+	rockchip_drm_dbg(vop2->dev, VOP_DEBUG_OVERLAY, "vp%d: %d windows, active layers %d",
 			 vp->id, hweight32(vp->win_mask), nr_layers);
 	if (nr_layers) {
 		vp->nr_layers = nr_layers;
 
 		sort(vop2_zpos, nr_layers, sizeof(vop2_zpos[0]), vop2_zpos_cmp, NULL);
+
+		if (vop2->version == VOP_VERSION_RK3588 && vop2_is_dovi_mode(vp))
+			vop2_crtc_update_zpos_for_dovi(crtc, vop2_zpos);
 
 		if (!vp->hdr10_at_splice_mode) {
 			if (is_vop3(vop2)) {
@@ -11236,7 +13225,10 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 			vop3_setup_alpha(vp, vop2_zpos);
 			vop3_setup_pipe_dly(vp, vop2_zpos);
 		} else {
-			vop2_setup_hdr10(vp, vop2_zpos[0].win_phys_id);
+			if (!vop2_is_dovi_mode(vp))
+				vop2_setup_hdr10(vp, vop2_zpos[0].win_phys_id);
+			else
+				vop2_setup_hdr_dovi(crtc);
 			vop2_setup_alpha(vp, vop2_zpos);
 			vop2_setup_dly_for_vp(vp);
 			vop2_setup_dly_for_window(vp, vop2_zpos);
@@ -11251,7 +13243,8 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 			vop2_setup_port_mux(vp);
 			if (!vp->hdr10_at_splice_mode)
 				vop2_setup_layer_mixer_for_vp(splice_vp, vop2_zpos_splice);
-			vop2_setup_hdr10(splice_vp, vop2_zpos_splice[0].win_phys_id);
+			if (!vop2_is_dovi_mode(vp))
+				vop2_setup_hdr10(splice_vp, vop2_zpos_splice[0].win_phys_id);
 			vop2_setup_alpha(splice_vp, vop2_zpos_splice);
 			vop2_setup_dly_for_vp(splice_vp);
 			vop2_setup_dly_for_window(splice_vp, vop2_zpos_splice);
@@ -11292,8 +13285,6 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 		}
 	}
 
-	if (vcstate->splice_mode)
-		kfree(vop2_zpos_splice);
 out:
 	kfree(vop2_zpos);
 }
@@ -11351,7 +13342,7 @@ static void vop2_tv_config_update(struct drm_crtc *crtc,
 
 	if (!vp_data->regs->bcsh_en.mask) {
 		if (vcstate->bcsh_en)
-			DRM_WARN("VP%d unsupported BCSH\n", vp->id);
+			DRM_DEBUG("VP%d unsupported BCSH\n", vp->id);
 		return;
 	}
 
@@ -11426,23 +13417,38 @@ static void vop3_post_csc_config(struct drm_crtc *crtc, struct post_acm *acm, st
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 	struct vop2 *vop2 = vp->vop2;
 	struct drm_plane *plane;
-	struct drm_plane_state *pstate;
-	struct post_csc_coef csc_coef;
-	struct post_csc_convert_mode convert_mode;
+	struct drm_plane_state *pstate, *max_yuv_pstate = NULL;
+	struct vop2_plane_state *vpstate;
+	struct post_csc_coef csc_coef = {};
+	struct post_csc_convert_mode convert_mode = {};
+	struct drm_rect *dest;
 	bool acm_enable;
 	bool post_r2y_en = false;
 	bool post_csc_en = false;
-	bool has_yuv_plane = false;
+	bool rgb_limited_plane = false;
 	int range_type;
+	u64 max_yuv_plane = 0, plane_area;
+	enum drm_color_encoding max_yuv_plane_color_encoding = DRM_COLOR_YCBCR_BT601;
 
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		struct vop2_win *win = to_vop2_win(plane);
 
 		pstate = win->base.state;
+		vpstate = to_vop2_plane_state(pstate);
+		dest = &vpstate->dest;
+
+		if (!pstate->fb->format->is_yuv &&
+		    pstate->color_range != DRM_COLOR_YCBCR_FULL_RANGE)
+			rgb_limited_plane = true;
 
 		if (pstate->fb->format->is_yuv) {
-			has_yuv_plane = true;
-			break;
+			plane_area = drm_rect_width(dest) * drm_rect_height(dest);
+			/* find yuv plane with largest area */
+			if (max_yuv_plane < plane_area) {
+				max_yuv_plane = plane_area;
+				max_yuv_plane_color_encoding = pstate->color_encoding;
+				max_yuv_pstate = pstate;
+			}
 		}
 	}
 
@@ -11476,25 +13482,49 @@ static void vop3_post_csc_config(struct drm_crtc *crtc, struct post_acm *acm, st
 	if (is_yuv_output(vcstate->bus_format))
 		convert_mode.is_output_yuv = true;
 
-	if (vp->has_dci_enabled_win)
+	if (vp->has_dci_enabled_win) {
 		convert_mode.is_input_full_range = true;
-	else if (has_yuv_plane)
-		convert_mode.is_input_full_range =
-			pstate->color_range == DRM_COLOR_YCBCR_FULL_RANGE ? 1 : 0;
-	else
-		convert_mode.is_input_full_range =
-			vcstate->color_range == DRM_COLOR_YCBCR_FULL_RANGE ? 1 : 0;
+	} else if (!vcstate->yuv_overlay) {
+		/* if there are yuv planes, choose max plane's range */
+		if (max_yuv_pstate) {
+			/* Todo RGB limit range plane */
+			convert_mode.is_input_full_range = true;
+		} else {
+			if (rgb_limited_plane)
+				convert_mode.is_input_full_range = false;
+			else
+				convert_mode.is_input_full_range = true;
+		}
+	} else {
+		/* yuv overlay range is limited */
+		convert_mode.is_input_full_range = false;
+	}
 
 	convert_mode.is_output_full_range =
 		vcstate->color_range == DRM_COLOR_YCBCR_FULL_RANGE ? 1 : 0;
 
 	vcstate->post_csc_mode = vop2_convert_csc_mode(vcstate->color_encoding, vcstate->color_range, CSC_13BIT_DEPTH);
 
+	convert_mode.output_color_encoding = vcstate->color_encoding;
+	/*
+	 * When all layers are rgb, the value of input_color_encoding
+	 * has no actual utility, however, the plane csc only supports
+	 * limited range under bt709. Therefore, in this scene, the colorspace
+	 * of plane csc is selected as bt601. The intput_color_encoding
+	 * is consistent with colorspace of plane csc, which is DRM_COLOR_YCBCR_BT601.
+	 * If there are any yuv planes, value of post-csc input_color_encoding
+	 * selects the value of the yuv plane with the largest area.
+	 */
+	if (!max_yuv_pstate)
+		convert_mode.intput_color_encoding = DRM_COLOR_YCBCR_BT601;
+	else
+		convert_mode.intput_color_encoding = max_yuv_plane_color_encoding;
+
+	if (convert_mode.intput_color_encoding != convert_mode.output_color_encoding ||
+	    convert_mode.is_input_full_range != convert_mode.is_output_full_range)
+		post_csc_en = true;
+
 	if (post_csc_en) {
-		if (has_yuv_plane)
-			convert_mode.color_encoding = pstate->color_encoding;
-		else
-			convert_mode.color_encoding = vcstate->color_encoding;
 		rockchip_calc_post_csc(csc, &csc_coef, &convert_mode);
 
 		VOP_MODULE_SET(vop2, vp, csc_coe00, csc_coef.csc_coef00);
@@ -11531,7 +13561,7 @@ static void vop3_post_acm_config(struct drm_crtc *crtc, struct post_acm *acm)
 	u32 value;
 	int i;
 
-	writel(0, vop2->acm_regs + RK3528_ACM_CTRL);
+	writel(0, vop2->acm_res.regs + RK3528_ACM_CTRL);
 	VOP_MODULE_SET(vop2, vp, acm_bypass_en, 0);
 
 	if (!acm || !acm->acm_enable)
@@ -11543,20 +13573,20 @@ static void vop3_post_acm_config(struct drm_crtc *crtc, struct post_acm *acm)
 		 * then update parameters and enable acm in second frame.
 		 */
 		vop2_cfg_done(crtc);
-		readx_poll_timeout(readl, vop2->acm_regs + RK3528_ACM_CTRL, value, !value,
+		readx_poll_timeout(readl, vop2->acm_res.regs + RK3528_ACM_CTRL, value, !value,
 				   200, 50000);
 	}
 
 	value = RK3528_ACM_ENABLE + ((adjusted_mode->hdisplay & 0xfff) << 8) +
 		((adjusted_mode->vdisplay & 0xfff) << 20);
-	writel(value, vop2->acm_regs + RK3528_ACM_CTRL);
+	writel(value, vop2->acm_res.regs + RK3528_ACM_CTRL);
 
 
-	writel(1, vop2->acm_regs + RK3528_ACM_FETCH_START);
+	writel(1, vop2->acm_res.regs + RK3528_ACM_FETCH_START);
 
 	value = (acm->y_gain & 0x3ff) + ((acm->h_gain << 10) & 0xffc00) +
 		((acm->s_gain << 20) & 0x3ff00000);
-	writel(value, vop2->acm_regs + RK3528_ACM_DELTA_RANGE);
+	writel(value, vop2->acm_res.regs + RK3528_ACM_DELTA_RANGE);
 
 	lut_y = &acm->gain_lut_hy[0];
 	lut_h = &acm->gain_lut_hy[ACM_GAIN_LUT_HY_LENGTH];
@@ -11564,7 +13594,7 @@ static void vop3_post_acm_config(struct drm_crtc *crtc, struct post_acm *acm)
 	for (i = 0; i < ACM_GAIN_LUT_HY_LENGTH; i++) {
 		value = (lut_y[i] & 0xff) + ((lut_h[i] << 8) & 0xff00) +
 			((lut_s[i] << 16) & 0xff0000);
-		writel(value, vop2->acm_regs + RK3528_ACM_YHS_DEL_HY_SEG0 + (i << 2));
+		writel(value, vop2->acm_res.regs + RK3528_ACM_YHS_DEL_HY_SEG0 + (i << 2));
 	}
 
 	lut_y = &acm->gain_lut_hs[0];
@@ -11573,7 +13603,7 @@ static void vop3_post_acm_config(struct drm_crtc *crtc, struct post_acm *acm)
 	for (i = 0; i < ACM_GAIN_LUT_HS_LENGTH; i++) {
 		value = (lut_y[i] & 0xff) + ((lut_h[i] << 8) & 0xff00) +
 			((lut_s[i] << 16) & 0xff0000);
-		writel(value, vop2->acm_regs + RK3528_ACM_YHS_DEL_HS_SEG0 + (i << 2));
+		writel(value, vop2->acm_res.regs + RK3528_ACM_YHS_DEL_HS_SEG0 + (i << 2));
 	}
 
 	lut_y = &acm->delta_lut_h[0];
@@ -11582,10 +13612,10 @@ static void vop3_post_acm_config(struct drm_crtc *crtc, struct post_acm *acm)
 	for (i = 0; i < ACM_DELTA_LUT_H_LENGTH; i++) {
 		value = (lut_y[i] & 0x3ff) + ((lut_h[i] << 12) & 0xff000) +
 			((lut_s[i] << 20) & 0x3ff00000);
-		writel(value, vop2->acm_regs + RK3528_ACM_YHS_DEL_HGAIN_SEG0 + (i << 2));
+		writel(value, vop2->acm_res.regs + RK3528_ACM_YHS_DEL_HGAIN_SEG0 + (i << 2));
 	}
 
-	writel(1, vop2->acm_regs + RK3528_ACM_FETCH_DONE);
+	writel(1, vop2->acm_res.regs + RK3528_ACM_FETCH_DONE);
 }
 
 static void vop2_post_sharp_config(struct drm_crtc *crtc)
@@ -11596,14 +13626,25 @@ static void vop2_post_sharp_config(struct drm_crtc *crtc)
 	struct post_sharp *post_sharp;
 	int i;
 
+	if (vp->sharp_disabled)
+		return;
+
+	if (vop2_is_left_right_or_odd_even_mode(vcstate)) {
+		if (post_sharp_enabled(crtc))
+			DRM_WARN("split is enabled, can't enable sharp\n");
+
+		vcstate->sharp_en = false;
+		return;
+	}
+
 	/* sharp work in yuv color space, if it is rgb overlay sharp shouldn't be enabled */
 	if (!vcstate->yuv_overlay || !post_sharp_enabled(crtc)) {
 		/*
 		 * Only disable all submodule when sharp turn off,
 		 * keep sw_sharp_enable always on
 		 */
-		if (vop2->sharp_regs)
-			writel(0x1, vop2->sharp_regs);
+		if (vop2->sharp_res.regs)
+			writel(0x1, vop2->sharp_res.regs);
 		vcstate->sharp_en = false;
 		return;
 	}
@@ -11611,9 +13652,34 @@ static void vop2_post_sharp_config(struct drm_crtc *crtc)
 	post_sharp = (struct post_sharp *)vcstate->post_sharp_data->data;
 
 	for (i = 0; i < SHARP_REG_LENGTH / 4; i++)
-		writel(post_sharp->regs[i], vop2->sharp_regs + i * 4);
+		writel(post_sharp->regs[i], vop2->sharp_res.regs + i * 4);
 
 	vcstate->sharp_en = true;
+}
+
+static void vop3_get_csc_info_from_bcsh(struct rockchip_crtc_state *vcstate,
+					struct post_csc *csc_info)
+{
+	csc_info->r_gain = 256;
+	csc_info->g_gain = 256;
+	csc_info->b_gain = 256;
+	csc_info->r_offset = 256;
+	csc_info->g_offset = 256;
+	csc_info->b_offset = 256;
+	if (vcstate->tv_state->brightness == 50 && vcstate->tv_state->contrast == 50 &&
+	    vcstate->tv_state->saturation == 50 && vcstate->tv_state->hue == 50) {
+		csc_info->csc_enable = false;
+		csc_info->brightness = 256;
+		csc_info->contrast = 256;
+		csc_info->saturation = 256;
+		csc_info->hue = 256;
+	} else {
+		csc_info->csc_enable = true;
+		csc_info->brightness = vcstate->tv_state->brightness * 511 / 100;
+		csc_info->contrast = vcstate->tv_state->contrast * 511 / 100;
+		csc_info->saturation = vcstate->tv_state->saturation * 511 / 100;
+		csc_info->hue = vcstate->tv_state->hue * 511 / 100;
+	}
 }
 
 static void vop2_cfg_update(struct drm_crtc *crtc,
@@ -11625,6 +13691,7 @@ static void vop2_cfg_update(struct drm_crtc *crtc,
 	const struct vop2_data *vop2_data = vop2->data;
 	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
 	struct vop2_video_port *splice_vp = &vop2->vps[vp_data->splice_vp_id];
+	struct post_csc default_csc_info;
 	uint32_t val;
 	uint32_t r, g, b;
 
@@ -11667,11 +13734,23 @@ static void vop2_cfg_update(struct drm_crtc *crtc,
 	if (vp_data->feature & VOP_FEATURE_OVERSCAN)
 		vop2_post_config(crtc);
 
+	if (vp_data->feature & VOP_FEATURE_DOVI)
+		vop2_dovi_enable(crtc);
+	if (vop2_is_dovi_mode(vp) && vp->enabled_win_mask) {
+		vop2_dovi_mode_config(crtc);
+		vop2_load_dovi_coe_table(crtc);
+	}
+
 	spin_unlock(&vop2->reg_lock);
 
-	if (vp_data->feature & VOP_FEATURE_POST_CSC)
-		vop3_post_csc_config(crtc, &vp->acm_info,
-				     vp->csc_info.csc_enable ? &vp->csc_info : NULL);
+	if (vp_data->feature & VOP_FEATURE_POST_CSC) {
+		if (vp->csc_info.csc_enable) {
+			vop3_post_csc_config(crtc, &vp->acm_info, &vp->csc_info);
+		} else {
+			vop3_get_csc_info_from_bcsh(vcstate, &default_csc_info);
+			vop3_post_csc_config(crtc, &vp->acm_info, &default_csc_info);
+		}
+	}
 
 	if ((vp_data->feature & VOP_FEATURE_POST_ACM) && vp->acm_state_changed)
 		vop3_post_acm_config(crtc, &vp->acm_info);
@@ -11760,9 +13839,27 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_stat
 	struct vop2_wb *wb = &vop2->wb;
 	struct drm_writeback_connector *wb_conn = &wb->conn;
 	struct drm_connector_state *conn_state = wb_conn->base.state;
-	bool wb_oneframe_mode = VOP_MODULE_GET(vop2, wb, one_frame_mode);
+	bool wb_mode = conn_state && conn_state->writeback_job && conn_state->writeback_job->fb;
+	bool dovi_mode = vop2_is_dovi_mode(vp) && vp->enabled_win_mask;
+	bool wb_oneframe_mode = false;
 
-	if (conn_state && conn_state->writeback_job && conn_state->writeback_job->fb && !wb_oneframe_mode) {
+	if (vop2->wb.regs)
+		wb_oneframe_mode = VOP_MODULE_GET(vop2, wb, one_frame_mode);
+#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
+	if (vp->rockchip_crtc.vop_dump_status == DUMP_KEEP ||
+	    vp->rockchip_crtc.vop_dump_times > 0) {
+		rockchip_drm_crtc_dump_plane_buffer(crtc);
+		vp->rockchip_crtc.vop_dump_times--;
+	}
+#endif
+
+	if ((wb_mode && !wb_oneframe_mode) || dovi_mode) {
+	/**
+	 * Avoid commit time close to vsync when enable writeback or dovi mode.
+	 * For writeback may be lost writeback frame when close to vsync,
+	 * For dovi mode may be appear dovi config and plane config take effect
+	 * at different frame.
+	 */
 		u16 vtotal = VOP_MODULE_GET(vop2, vp, dsp_vtotal);
 		u32 current_line = vop2_read_vcnt(vp);
 
@@ -11784,7 +13881,7 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_stat
 
 	vop2_cfg_update(crtc, old_cstate);
 
-	if (!vop2->is_iommu_enabled && vop2->is_iommu_needed) {
+	if (!vop2->is_iommu_enabled) {
 		enum rockchip_drm_vop_aclk_mode aclk_mode = vop2->aclk_mode;
 		bool enter_vop_aclk_reset_mode = false;
 
@@ -11835,10 +13932,12 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_stat
 	spin_lock_irqsave(&vop2->irq_lock, flags);
 	vop2_wb_commit(crtc);
 	vop2_cfg_done(crtc);
+	vp->win_cfg_done_bits = 0;
 
 	if (vp->mcu_timing.mcu_pix_total)
 		VOP_MODULE_SET(vop2, vp, mcu_hold_mode, 0);
 
+	vp->rockchip_crtc.frame_count++;
 	spin_unlock_irqrestore(&vop2->irq_lock, flags);
 
 	/*
@@ -11941,6 +14040,8 @@ static struct drm_crtc_state *vop2_crtc_duplicate_state(struct drm_crtc *crtc)
 		drm_property_blob_get(vcstate->cubic_lut_data);
 	if (vcstate->post_sharp_data)
 		drm_property_blob_get(vcstate->post_sharp_data);
+	if (vcstate->dimming_data)
+		drm_property_blob_get(vcstate->dimming_data);
 
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &vcstate->base);
 	return &vcstate->base;
@@ -11957,6 +14058,7 @@ static void vop2_crtc_destroy_state(struct drm_crtc *crtc,
 	drm_property_blob_put(vcstate->post_csc_data);
 	drm_property_blob_put(vcstate->cubic_lut_data);
 	drm_property_blob_put(vcstate->post_sharp_data);
+	drm_property_blob_put(vcstate->dimming_data);
 	kfree(vcstate);
 }
 
@@ -12122,6 +14224,11 @@ static int vop2_crtc_atomic_get_property(struct drm_crtc *crtc,
 		return 0;
 	}
 
+	if (property == vp->reserved_plane_mask_prop) {
+		*val = BIT(vp->reserved_plane_phy_id);
+		return 0;
+	}
+
 	if (property == vp->hdr_ext_data_prop) {
 		*val = vcstate->hdr_ext_data ? vcstate->hdr_ext_data->base.id : 0;
 		return 0;
@@ -12147,6 +14254,11 @@ static int vop2_crtc_atomic_get_property(struct drm_crtc *crtc,
 		return 0;
 	}
 
+	if (property == private->dimming_data_prop) {
+		*val = (vcstate->dimming_data) ? vcstate->dimming_data->base.id : 0;
+		return 0;
+	}
+
 	DRM_ERROR("failed to get vop2 crtc property: %s\n", property->name);
 
 	return -EINVAL;
@@ -12162,12 +14274,20 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(state);
 	struct drm_mode_config *mode_config = &drm_dev->mode_config;
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
 	bool replaced = false;
 	int ret;
 
 	if (property == mode_config->tv_left_margin_property) {
 		if (vcstate->sharp_en) {
 			DRM_ERROR("sharp is enabled, failed to set %s\n", property->name);
+			return 0;
+		}
+
+		if (vop2_is_left_right_or_odd_even_mode(vcstate) &&
+		    vop2->version == VOP_VERSION_RK3576) {
+			DRM_ERROR("split is enabled, failed to set %s\n", property->name);
 			return 0;
 		}
 		vcstate->left_margin = val;
@@ -12179,6 +14299,12 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 			DRM_ERROR("sharp is enabled, failed to set %s\n", property->name);
 			return 0;
 		}
+
+		if (vop2_is_left_right_or_odd_even_mode(vcstate) &&
+		    vop2->version == VOP_VERSION_RK3576) {
+			DRM_ERROR("split is enabled, failed to set %s\n", property->name);
+			return 0;
+		}
 		vcstate->right_margin = val;
 		return 0;
 	}
@@ -12188,6 +14314,12 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 			DRM_ERROR("sharp is enabled, failed to set %s\n", property->name);
 			return 0;
 		}
+
+		if (vop2_is_left_right_or_odd_even_mode(vcstate) &&
+		    vop2->version == VOP_VERSION_RK3576) {
+			DRM_ERROR("split is enabled, failed to set %s\n", property->name);
+			return 0;
+		}
 		vcstate->top_margin = val;
 		return 0;
 	}
@@ -12195,6 +14327,12 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 	if (property == mode_config->tv_bottom_margin_property) {
 		if (vcstate->sharp_en) {
 			DRM_ERROR("sharp is enabled, failed to set %s\n", property->name);
+			return 0;
+		}
+
+		if (vop2_is_left_right_or_odd_even_mode(vcstate) &&
+		    vop2->version == VOP_VERSION_RK3576) {
+			DRM_ERROR("split is enabled, failed to set %s\n", property->name);
 			return 0;
 		}
 		vcstate->bottom_margin = val;
@@ -12224,6 +14362,14 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 
 	if (property == vp->min_refresh_rate_prop) {
 		vcstate->min_refresh_rate = val;
+		return 0;
+	}
+
+	if (property == vp->reserved_plane_mask_prop) {
+		if (!val || hweight32(val) > 1 || !(val & vop2_data->plane_mask_base))
+			vp->reserved_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
+		else
+			vp->reserved_plane_phy_id = ilog2(val);
 		return 0;
 	}
 
@@ -12273,6 +14419,16 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 		return ret;
 	}
 
+	if (property == private->dimming_data_prop) {
+		ret = vop2_atomic_replace_property_blob_from_id(drm_dev,
+								&vcstate->dimming_data,
+								val,
+								-1, -1,
+								&replaced);
+		vcstate->dimming_changed |= replaced;
+		return ret;
+	}
+
 	DRM_ERROR("failed to set vop2 crtc property %s\n", property->name);
 
 	return -EINVAL;
@@ -12293,6 +14449,8 @@ static const struct drm_crtc_funcs vop2_crtc_funcs = {
 	.set_crc_source = vop2_crtc_set_crc_source,
 	.verify_crc_source = vop2_crtc_verify_crc_source,
 	.get_crc_sources = vop2_crtc_get_crc_sources,
+	.late_register = vop2_crtc_late_register,
+	.early_unregister = vop2_crtc_early_unregister,
 };
 
 static void vop2_fb_unref_worker(struct drm_flip_work *work, void *val)
@@ -12384,8 +14542,12 @@ static void vop2_wb_handler(struct vop2_video_port *vp)
 	uint8_t wb_en;
 	uint8_t wb_vp_id;
 	uint8_t i;
-	bool wb_oneframe_mode = VOP_MODULE_GET(vop2, wb, one_frame_mode);
+	bool wb_oneframe_mode;
 
+	if (!vop2->wb.regs)
+		return;
+
+	wb_oneframe_mode = VOP_MODULE_GET(vop2, wb, one_frame_mode);
 	wb_en = VOP_MODULE_GET(vop2, wb, enable);
 	wb_vp_id = VOP_MODULE_GET(vop2, wb, vp_id);
 	if (wb_vp_id != vp->id)
@@ -12411,6 +14573,35 @@ static void vop2_wb_handler(struct vop2_video_port *vp)
 		}
 	}
 	spin_unlock_irqrestore(&wb->job_lock, flags);
+}
+
+static void vop2_dovi_hanle_irqs(struct drm_crtc *crtc, uint32_t active_irqs)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct vop2_dovi_core *dovi_core;
+	u32 val = 0;
+
+	if (active_irqs & DOLBY_CORE1_INTR) {
+		dovi_core = &vop2->dovi_cores[0];
+		val = VOP_MODULE_GET(vop2, dovi_core, interrupt_raw);
+		VOP_MODULE_SET(vop2, dovi_core, interrupt_raw, val);
+		drm_dbg(vop2, "dovi core1 irq: 0x%x\n", val);
+	}
+
+	if (active_irqs & DOLBY_CORE2_INTR) {
+		dovi_core = &vop2->dovi_cores[1];
+		val = VOP_MODULE_GET(vop2, dovi_core, interrupt_raw);
+		VOP_MODULE_SET(vop2, dovi_core, interrupt_raw, val);
+		drm_dbg(vop2, "dovi core2 irq: 0x%x\n", val);
+	}
+
+	if (active_irqs & DOLBY_CORE3_INTR) {
+		dovi_core = &vop2->dovi_cores[2];
+		val = VOP_MODULE_GET(vop2, dovi_core, interrupt_raw);
+		VOP_MODULE_SET(vop2, dovi_core, interrupt_raw, val);
+		drm_dbg(vop2, "dovi core3 irq: 0x%x\n", val);
+	}
 }
 
 static void vop2_dsc_isr(struct vop2 *vop2)
@@ -12450,6 +14641,34 @@ static void vop2_dsc_isr(struct vop2 *vop2)
 	}
 }
 
+static void vop2_frac_mvrr_update(struct drm_crtc *crtc, struct vop2_video_port *vp)
+{
+	struct rockchip_crtc_state *vcstate;
+	struct drm_display_mode *adjust_mode;
+	unsigned int new_vtotal, vfp, new_vfp;
+
+	vcstate = to_rockchip_crtc_state(crtc->state);
+	/*
+	 * When hdmi qms-vrr is enabled and M_VRR(The difference between
+	 * current refresh rate vfp and the vfp of the base fresh rate)
+	 * is fractional. Sources should alternate between two sequential
+	 * values of M_VRR to better approximate the fractional M_VRR.
+	 */
+	if (vcstate->hdmi_vrr.next_tfr_val && vcstate->hdmi_vrr.m_const) {
+		adjust_mode = &crtc->state->adjusted_mode;
+		new_vtotal = rockchip_hdmi_vrr_calc_new_vtotal(vcstate->hdmi_vrr.mconst_val,
+							       vcstate->hdmi_vrr.vrr_frame_cnt);
+		if (!new_vtotal) {
+			DRM_ERROR("qms vrr invalid vtotal\n");
+		} else {
+			vfp = adjust_mode->vsync_start - adjust_mode->vdisplay;
+			new_vfp = vfp + new_vtotal - adjust_mode->vtotal;
+			vop2_crtc_update_vrr_timing(crtc, new_vtotal, new_vfp);
+			vcstate->hdmi_vrr.vrr_frame_cnt++;
+		}
+	}
+}
+
 static irqreturn_t vop2_isr(int irq, void *data)
 {
 	struct vop2 *vop2 = data;
@@ -12459,7 +14678,7 @@ static irqreturn_t vop2_isr(int irq, void *data)
 	size_t vp_max = min_t(size_t, vop2_data->nr_vps, ROCKCHIP_MAX_CRTC);
 	size_t axi_max = min_t(size_t, vop2_data->nr_axi_intr, VOP2_SYS_AXI_BUS_NUM);
 	uint32_t vp_irqs[ROCKCHIP_MAX_CRTC];
-	uint32_t axi_irqs[VOP2_SYS_AXI_BUS_NUM];
+	uint32_t axi_irqs[VOP2_SYS_AXI_BUS_NUM] = {0};
 	uint32_t active_irqs;
 	uint32_t wb_irqs;
 	unsigned long flags;
@@ -12469,10 +14688,7 @@ static irqreturn_t vop2_isr(int irq, void *data)
 #define ERROR_HANDLER(x) \
 	do { \
 		if (active_irqs & x##_INTR) {\
-			if (x##_INTR == POST_BUF_EMPTY_INTR) \
-				DRM_DEV_ERROR_RATELIMITED(vop2->dev, #x " irq err at vp%d\n", vp->id); \
-			else \
-				DRM_DEV_ERROR_RATELIMITED(vop2->dev, #x " irq err\n"); \
+			DRM_DEV_ERROR_RATELIMITED(vop2->dev, #x " irq err\n"); \
 			active_irqs &= ~x##_INTR; \
 			ret = IRQ_HANDLED; \
 		} \
@@ -12497,8 +14713,11 @@ static irqreturn_t vop2_isr(int irq, void *data)
 	spin_lock_irqsave(&vop2->irq_lock, flags);
 	for (i = 0; i < vp_max; i++)
 		vp_irqs[i] = vop2_read_and_clear_active_vp_irqs(vop2, i);
-	for (i = 0; i < axi_max; i++)
+	for (i = 0; i < axi_max; i++) {
+		if (is_used_axi(vop2, i) == false)
+			continue;
 		axi_irqs[i] = vop2_read_and_clear_axi_irqs(vop2, i);
+	}
 	wb_irqs = vop2_read_and_clear_wb_irqs(vop2);
 	spin_unlock_irqrestore(&vop2->irq_lock, flags);
 
@@ -12535,17 +14754,29 @@ static irqreturn_t vop2_isr(int irq, void *data)
 		}
 
 		if (active_irqs & FS_FIELD_INTR) {
-			rockchip_drm_dbg(vop2->dev, VOP_DEBUG_VSYNC, "vsync_vp%d\n", vp->id);
+			rockchip_drm_dbg(vop2->dev, VOP_DEBUG_VSYNC, "vsync_vp%d", vp->id);
 			vop2_wb_handler(vp);
 			if (likely(!vp->skip_vsync) || (vp->layer_sel_update == false)) {
 				drm_crtc_handle_vblank(crtc);
 				vop2_handle_vblank(vop2, crtc);
 			}
+			vop2_frac_mvrr_update(crtc, vp);
 			active_irqs &= ~FS_FIELD_INTR;
 			ret = IRQ_HANDLED;
 		}
 
-		ERROR_HANDLER(POST_BUF_EMPTY);
+		if (active_irqs & (DOLBY_CORE1_INTR | DOLBY_CORE2_INTR | DOLBY_CORE3_INTR)) {
+			vop2_dovi_hanle_irqs(crtc, active_irqs);
+			active_irqs &= ~(DOLBY_CORE1_INTR | DOLBY_CORE2_INTR | DOLBY_CORE3_INTR);
+			ret = IRQ_HANDLED;
+		}
+
+		if (active_irqs & POST_BUF_EMPTY_INTR) {
+			vop2_handle_post_buf_empty(crtc);
+			DRM_DEV_ERROR_RATELIMITED(vop2->dev, "POST_BUF_EMPTY irq err at vp%d\n", vp->id);
+			active_irqs &= ~POST_BUF_EMPTY_INTR;
+			ret = IRQ_HANDLED;
+		}
 
 		/* Unhandled irqs are spurious. */
 		if (active_irqs)
@@ -12559,6 +14790,8 @@ static irqreturn_t vop2_isr(int irq, void *data)
 	}
 
 	for (i = 0; i < axi_max; i++) {
+		if (is_used_axi(vop2, i) == false)
+			continue;
 		active_irqs = axi_irqs[i];
 
 		ERROR_HANDLER(BUS_ERROR);
@@ -12577,16 +14810,41 @@ out:
 	return ret;
 }
 
+static void vop3_writeback_complete(struct vop2 *vop2)
+{
+	struct vop2_wb *wb = &vop2->wb;
+	struct vop2_video_port *vp;
+	uint8_t wb_vp_id;
+	bool wb_oneframe_mode;
+	bool wb_en;
+
+	wb_en = VOP_MODULE_GET(vop2, wb, enable);
+	wb_oneframe_mode = VOP_MODULE_GET(vop2, wb, one_frame_mode);
+	/*
+	 * The write back should work in one shot mode,
+	 * stop when write back complete in next vsync.
+	 */
+	if (wb_en && !wb_oneframe_mode) {
+		wb_vp_id = VOP_MODULE_GET(vop2, wb, vp_id);
+		vp = &vop2->vps[wb_vp_id];
+		vop2_wb_disable(vp);
+	}
+	drm_writeback_signal_completion(&vop2->wb.conn, 0);
+}
+
 static irqreturn_t vop3_sys_isr(int irq, void *data)
 {
 	struct vop2 *vop2 = data;
 	const struct vop2_data *vop2_data = vop2->data;
 	int ret = IRQ_NONE;
 	size_t axi_max = min_t(size_t, vop2_data->nr_axi_intr, VOP2_SYS_AXI_BUS_NUM);
-	uint32_t axi_irqs[VOP2_SYS_AXI_BUS_NUM];
+	uint32_t axi_irqs[VOP2_SYS_AXI_BUS_NUM] = {0};
 	uint32_t wb_irqs, active_irqs;
 	unsigned long flags;
 	int i = 0;
+
+	if (vop2->shared_mode_res.shared_mode == ROCKCHIP_VOP2_SHARED_MODE_PRIMARY)
+		irq_set_irqchip_state(vop2->virtual_irq, IRQCHIP_STATE_PENDING, true);
 
 #define SYS_ERROR_HANDLER(x) \
 	do { \
@@ -12615,18 +14873,29 @@ static irqreturn_t vop3_sys_isr(int irq, void *data)
 	 */
 	spin_lock_irqsave(&vop2->irq_lock, flags);
 	wb_irqs = vop2_read_and_clear_wb_irqs(vop2);
-	for (i = 0; i < axi_max; i++)
+	for (i = 0; i < axi_max; i++) {
+		if (is_used_axi(vop2, i) == false)
+			continue;
 		axi_irqs[i] = vop2_read_and_clear_axi_irqs(vop2, i);
+	}
 	spin_unlock_irqrestore(&vop2->irq_lock, flags);
 
 	if (wb_irqs) {
 		active_irqs = wb_irqs;
 		SYS_ERROR_HANDLER(WB_UV_FIFO_FULL);
 		SYS_ERROR_HANDLER(WB_YRGB_FIFO_FULL);
-		SYS_ERROR_HANDLER(WB_COMPLETE);
+		if (active_irqs & WB_COMPLETE_INTR) {
+			active_irqs &= ~WB_COMPLETE_INTR;
+			vop3_writeback_complete(vop2);
+		}
+		/* Unhandled irqs are spurious. */
+		if (active_irqs)
+			DRM_ERROR("Unknown writeback IRQs: %02x\n", active_irqs);
 	}
 
 	for (i = 0; i < axi_max; i++) {
+		if (is_used_axi(vop2, i) == false)
+			continue;
 		active_irqs = axi_irqs[i];
 
 		SYS_ERROR_HANDLER(BUS_ERROR);
@@ -12693,10 +14962,10 @@ static irqreturn_t vop3_vp_isr(int irq, void *data)
 	}
 
 	if (active_irqs & FS_FIELD_INTR) {
-		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_VSYNC, "vsync_vp%d\n", vp->id);
-		vop2_wb_handler(vp);
+		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_VSYNC, "vsync_vp%d", vp->id);
 		drm_crtc_handle_vblank(crtc);
 		vop2_handle_vblank(vop2, crtc);
+		vop2_frac_mvrr_update(crtc, vp);
 		active_irqs &= ~FS_FIELD_INTR;
 		ret = IRQ_HANDLED;
 	}
@@ -12806,18 +15075,53 @@ static bool vop3_ignore_plane(struct vop2 *vop2, struct vop2_win *win)
 		return false;
 }
 
-static u32 vop3_esmart_linebuffer_size(struct vop2 *vop2, struct vop2_win *win)
+static int vop2_get_max_output_width(struct vop2 *vop2, struct vop2_win *win)
 {
-	if (!is_vop3(vop2) || vop2_cluster_window(win))
-		return vop2->data->max_output.width;
+	int width = vop2->data->win[win->win_id].max_output.width;
 
-	if (vop2->esmart_lb_mode == VOP3_ESMART_2K_2K_2K_2K_MODE ||
-	    (vop2->esmart_lb_mode == VOP3_ESMART_4K_2K_2K_MODE && win->phys_id != ROCKCHIP_VOP2_ESMART0) ||
-	    (vop2->esmart_lb_mode == VOP3_ESMART_4K_4K_2K_2K_MODE &&
-	     (win->phys_id == ROCKCHIP_VOP2_ESMART2 || win->phys_id == ROCKCHIP_VOP2_ESMART3)))
-		return vop2->data->max_output.width / 2;
-	else
-		return vop2->data->max_output.width;
+	if (vop2_cluster_window(win))
+		return width;
+
+	switch (vop2->version) {
+	case VOP_VERSION_RK3528:
+	case VOP_VERSION_RK3562:
+		if (vop2->esmart_lb_mode == VOP3_ESMART_2K_2K_2K_2K_MODE)
+			return width / 2;
+		else if (vop2->esmart_lb_mode == VOP3_ESMART_4K_2K_2K_MODE &&
+			 (win->phys_id == ROCKCHIP_VOP2_ESMART2 ||
+			  win->phys_id == ROCKCHIP_VOP2_ESMART3))
+			return width / 2;
+		else
+			return width;
+	case VOP_VERSION_RK3576:
+		if (vop2->esmart_lb_mode == VOP3_ESMART_4K_4K_2K_2K_MODE &&
+		    (win->phys_id == ROCKCHIP_VOP2_ESMART2 ||
+		     win->phys_id == ROCKCHIP_VOP2_ESMART3))
+			return width / 2;
+		else
+			return width;
+	case VOP_VERSION_RK3568:
+	case VOP_VERSION_RK3588:
+	default:
+		return width;
+	}
+}
+
+static int rk3576_shared_mode_esmart_scale_engine(int phy_id)
+{
+	switch (phy_id) {
+	case ROCKCHIP_VOP2_ESMART0:
+		return 0;
+	case ROCKCHIP_VOP2_ESMART1:
+		return 1;
+	case ROCKCHIP_VOP2_ESMART2:
+		return 2;
+	case ROCKCHIP_VOP2_ESMART3:
+		return 3;
+	default:
+		DRM_ERROR("Unsupported phy_id:%d\n", phy_id);
+		return 0;
+	}
 }
 
 static void vop3_init_esmart_scale_engine(struct vop2 *vop2)
@@ -12831,7 +15135,10 @@ static void vop3_init_esmart_scale_engine(struct vop2 *vop2)
 		if (win->parent || vop2_cluster_window(win))
 			continue;
 
-		win->scale_engine_num = scale_engine_num++;
+		if (vop2->shared_mode_res.shared_mode)
+			win->scale_engine_num = rk3576_shared_mode_esmart_scale_engine(win->phys_id);
+		else
+			win->scale_engine_num = scale_engine_num++;
 	}
 }
 
@@ -12882,6 +15189,8 @@ static int vop2_plane_init(struct vop2 *vop2, struct vop2_win *win, unsigned lon
 					  BIT(DRM_COLOR_YCBCR_FULL_RANGE),
 					  DRM_COLOR_YCBCR_BT601,
 					  DRM_COLOR_YCBCR_LIMITED_RANGE);
+	if (win->regs->background.mask && !win->parent && !vop2_cluster_window(win))
+		drm_object_attach_property(&win->base.base, private->bg_prop, 0);
 
 	drm_object_attach_property(&win->base.base, private->async_commit_prop, 0);
 
@@ -12891,6 +15200,9 @@ static int vop2_plane_init(struct vop2 *vop2, struct vop2_win *win, unsigned lon
 	else
 		drm_object_attach_property(&win->base.base, private->share_id_prop,
 					   win->base.base.id);
+
+	drm_object_attach_property(&win->base.base, private->dovi_input_type_prop, 0);
+
 	if (win->supported_rotations)
 		drm_plane_create_rotation_property(&win->base, DRM_MODE_ROTATE_0,
 						   DRM_MODE_ROTATE_0 | win->supported_rotations);
@@ -12902,18 +15214,15 @@ static int vop2_plane_init(struct vop2 *vop2, struct vop2_win *win, unsigned lon
 	if (win->feature & WIN_FEATURE_DCI)
 		vop2_plane_create_dci_property(vop2, win);
 
-	max_width = vop2->data->max_input.width;
-	max_height = vop2->data->max_input.height;
-	if (win->feature & WIN_FEATURE_CLUSTER_SUB)
-		max_width >>= 1;
+	max_width = vop2->data->win[win->win_id].max_input.width;
+	max_height = vop2->data->win[win->win_id].max_input.height;
 	win->input_width_prop = drm_property_create_range(vop2->drm_dev, DRM_MODE_PROP_IMMUTABLE,
 							  "INPUT_WIDTH", 0, max_width);
 	win->input_height_prop = drm_property_create_range(vop2->drm_dev, DRM_MODE_PROP_IMMUTABLE,
 							   "INPUT_HEIGHT", 0, max_height);
-	max_width = vop3_esmart_linebuffer_size(vop2, win);
-	max_height = vop2->data->max_output.height;
-	if (win->feature & WIN_FEATURE_CLUSTER_SUB)
-		max_width >>= 1;
+
+	max_width = vop2_get_max_output_width(vop2, win);
+	max_height = vop2->data->win[win->win_id].max_output.height;
 	win->output_width_prop = drm_property_create_range(vop2->drm_dev, DRM_MODE_PROP_IMMUTABLE,
 							   "OUTPUT_WIDTH", 0, max_width);
 	win->output_height_prop = drm_property_create_range(vop2->drm_dev, DRM_MODE_PROP_IMMUTABLE,
@@ -12943,6 +15252,23 @@ static int vop2_plane_init(struct vop2 *vop2, struct vop2_win *win, unsigned lon
 	drm_object_attach_property(&win->base.base, win->scale_prop, 0);
 	if (win->regs->color_key.mask)
 		drm_object_attach_property(&win->base.base, win->color_key_prop, 0);
+
+	/*
+	 * argb1555 support alpha map config from userspace:
+	 * bit[7, 0]: alpha 0 mapping value;
+	 * bit[15,8]: alpha 1 mapping value;
+	 * bit[31]  : alpha map enable.
+	 */
+	if (vop2_supported_argb1555(vop2, win) && !win->parent) {
+		win->alpha_map_prop = drm_property_create_range(vop2->drm_dev, 0, "alpha_map", 0,
+								0x8fffffff);
+		if (!win->alpha_map_prop) {
+			DRM_ERROR("failed to create alpha_map property\n");
+			return -ENOMEM;
+		}
+
+		drm_object_attach_property(&win->base.base, win->alpha_map_prop, 0x8000ff00);
+	}
 
 	return 0;
 }
@@ -12978,6 +15304,13 @@ static struct drm_plane *vop2_cursor_plane_init(struct vop2_video_port *vp, u8 e
 
 	win = vop2_find_win_by_phys_id(vop2, vp->cursor_win_id);
 	if (win) {
+		if (!vop2_win_can_attach_to_vp(vp, win)) {
+			DRM_DEV_ERROR(vop2->dev,
+				      "Assigned cursor plane: %s can not attach to VP%d\n",
+				      vop2_plane_phys_id_to_string(vp->cursor_win_id), vp->id);
+			return NULL;
+		}
+
 		if (vop2->disable_win_move)
 			possible_crtcs = BIT(registered_num_crtcs);
 		else
@@ -13002,10 +15335,12 @@ static int vop2_gamma_init(struct vop2 *vop2)
 	int i = 0, j = 0;
 	u32 lut_len = 0;
 
-	if (!vop2->lut_regs)
+	if (!vop2->lut_res.regs)
 		return 0;
 
 	for (i = 0; i < vop2_data->nr_vps; i++) {
+		if (vop2_skip_shared_vp(vop2, i))
+			continue;
 		vp = &vop2->vps[i];
 		crtc = &vp->rockchip_crtc.crtc;
 		if (!crtc->dev)
@@ -13045,6 +15380,38 @@ static int vop2_gamma_init(struct vop2 *vop2)
 	return 0;
 }
 
+static int vop2_crtc_create_reserved_plane_mask_property(struct vop2 *vop2,
+							 struct drm_crtc *crtc)
+{
+	struct drm_property *prop;
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+
+	static const struct drm_prop_enum_list props[] = {
+		{ ROCKCHIP_VOP2_CLUSTER0, "Cluster0" },
+		{ ROCKCHIP_VOP2_CLUSTER1, "Cluster1" },
+		{ ROCKCHIP_VOP2_ESMART0, "Esmart0" },
+		{ ROCKCHIP_VOP2_ESMART1, "Esmart1" },
+		{ ROCKCHIP_VOP2_SMART0, "Smart0" },
+		{ ROCKCHIP_VOP2_SMART1, "Smart1" },
+		{ ROCKCHIP_VOP2_CLUSTER2, "Cluster2" },
+		{ ROCKCHIP_VOP2_CLUSTER3, "Cluster3" },
+		{ ROCKCHIP_VOP2_ESMART2, "Esmart2" },
+		{ ROCKCHIP_VOP2_ESMART3, "Esmart3" },
+	};
+
+	prop = drm_property_create_bitmask(vop2->drm_dev, 0, "RESERVED_PLANE_MASK",
+					   props, ARRAY_SIZE(props), 0xffffffff);
+	if (!prop) {
+		DRM_DEV_ERROR(vop2->dev, "create reserved_plane_mask prop for vp%d failed\n", vp->id);
+		return -ENOMEM;
+	}
+
+	vp->reserved_plane_mask_prop = prop;
+	drm_object_attach_property(&crtc->base, vp->reserved_plane_mask_prop, BIT(vp->reserved_plane_phy_id));
+
+	return 0;
+}
+
 static int vop2_crtc_create_plane_mask_property(struct vop2 *vop2,
 						struct drm_crtc *crtc,
 						uint32_t plane_mask)
@@ -13063,6 +15430,8 @@ static int vop2_crtc_create_plane_mask_property(struct vop2 *vop2,
 		{ ROCKCHIP_VOP2_CLUSTER3, "Cluster3" },
 		{ ROCKCHIP_VOP2_ESMART2, "Esmart2" },
 		{ ROCKCHIP_VOP2_ESMART3, "Esmart3" },
+		{ ROCKCHIP_VOP2_CURSOR0, "Cursor0" },
+		{ ROCKCHIP_VOP2_CURSOR1, "Cursor1" },
 	};
 
 	prop = drm_property_create_bitmask(vop2->drm_dev,
@@ -13091,7 +15460,7 @@ static int vop2_crtc_create_feature_property(struct vop2 *vop2, struct drm_crtc 
 	static const struct drm_prop_enum_list props[] = {
 		{ ROCKCHIP_DRM_CRTC_FEATURE_ALPHA_SCALE, "ALPHA_SCALE" },
 		{ ROCKCHIP_DRM_CRTC_FEATURE_HDR10, "HDR10" },
-		{ ROCKCHIP_DRM_CRTC_FEATURE_NEXT_HDR, "NEXT_HDR" },
+		{ ROCKCHIP_DRM_CRTC_FEATURE_DOVI, "DOVI" },
 		{ ROCKCHIP_DRM_CRTC_FEATURE_VIVID_HDR, "VIVID_HDR" },
 	};
 
@@ -13099,8 +15468,8 @@ static int vop2_crtc_create_feature_property(struct vop2 *vop2, struct drm_crtc 
 		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_ALPHA_SCALE);
 	if (vp_data->feature & VOP_FEATURE_HDR10)
 		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_HDR10);
-	if (vp_data->feature & VOP_FEATURE_NEXT_HDR)
-		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_NEXT_HDR);
+	if (vp_data->feature & VOP_FEATURE_DOVI)
+		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_DOVI);
 	if (vp_data->feature & VOP_FEATURE_VIVID_HDR)
 		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_VIVID_HDR);
 
@@ -13235,11 +15604,6 @@ static int vop2_crtc_create_post_sharp_property(struct vop2 *vop2, struct drm_cr
 #define RK3566_MIRROR_PLANE_MASK (BIT(ROCKCHIP_VOP2_CLUSTER1) | BIT(ROCKCHIP_VOP2_ESMART1) | \
 				  BIT(ROCKCHIP_VOP2_SMART1))
 
-static inline bool vop2_win_can_attach_to_vp(struct vop2_video_port *vp, struct vop2_win *win)
-{
-	return win->possible_vp_mask & BIT(vp->id);
-}
-
 /*
  * Returns:
  * Registered crtc number on success, negative error code on failure.
@@ -13276,6 +15640,8 @@ static int vop2_create_crtc(struct vop2 *vop2, uint8_t enabled_vp_mask)
 	 * initial all the vp.
 	 */
 	for (i = 0; i < vop2_data->nr_vps; i++) {
+		if (vop2_skip_shared_vp(vop2, i))
+			continue;
 		vp = &vop2->vps[i];
 		if (vp->plane_mask) {
 			bootloader_initialized = true;
@@ -13298,6 +15664,8 @@ static int vop2_create_crtc(struct vop2 *vop2, uint8_t enabled_vp_mask)
 		primary = NULL;
 		cursor = NULL;
 
+		if (vop2_skip_shared_vp(vop2, i))
+			continue;
 		/*
 		 * make sure that the vp to be registered has at least one connector.
 		 */
@@ -13335,9 +15703,9 @@ static int vop2_create_crtc(struct vop2 *vop2, uint8_t enabled_vp_mask)
 
 		snprintf(clk_name, sizeof(clk_name), "dclk_src_vp%d", vp->id);
 		vp->dclk_parent = devm_clk_get_optional(vop2->dev, clk_name);
-		if (IS_ERR(vp->dclk)) {
+		if (IS_ERR(vp->dclk_parent)) {
 			DRM_DEV_ERROR(vop2->dev, "failed to get %s\n", clk_name);
-			return PTR_ERR(vp->dclk);
+			return PTR_ERR(vp->dclk_parent);
 		}
 
 		crtc = &vp->rockchip_crtc.crtc;
@@ -13349,6 +15717,8 @@ static int vop2_create_crtc(struct vop2 *vop2, uint8_t enabled_vp_mask)
 		}
 		crtc->port = port;
 		of_property_read_u32(port, "cursor-win-id", &vp->cursor_win_id);
+
+		vp->sharp_disabled = of_property_read_bool(port, "sharp-disabled");
 
 		plane_mask = vp->plane_mask;
 		if (vop2_soc_is_rk3566()) {
@@ -13475,6 +15845,7 @@ static int vop2_create_crtc(struct vop2 *vop2, uint8_t enabled_vp_mask)
 		drm_object_attach_property(&crtc->base, private->aclk_prop, 0);
 		drm_object_attach_property(&crtc->base, private->bg_prop, 0);
 		drm_object_attach_property(&crtc->base, private->line_flag_prop, 0);
+		drm_object_attach_property(&crtc->base, private->dimming_data_prop, 0);
 		if (vp_data->feature & VOP_FEATURE_OVERSCAN) {
 			drm_object_attach_property(&crtc->base,
 						   drm_dev->mode_config.tv_left_margin_property, 100);
@@ -13485,18 +15856,21 @@ static int vop2_create_crtc(struct vop2 *vop2, uint8_t enabled_vp_mask)
 			drm_object_attach_property(&crtc->base,
 						   drm_dev->mode_config.tv_bottom_margin_property, 100);
 		}
-		if (plane_mask)
+		/*
+		 * For vop3, user can switch planes between different CRTCs based
+		 * on the &drm_plane.possible_crtcs in userspace, so the 'PLANE_MASK'
+		 * property is not required.
+		 */
+		if (plane_mask && !is_vop3(vop2))
 			vop2_crtc_create_plane_mask_property(vop2, crtc, plane_mask);
+
+		if (vp->reserved_plane_phy_id != ROCKCHIP_VOP2_PHY_ID_INVALID)
+			vop2_crtc_create_reserved_plane_mask_property(vop2, crtc);
+
 		vop2_crtc_create_feature_property(vop2, crtc);
 		vop2_crtc_create_vrr_property(vop2, crtc);
 
-		ret = drm_self_refresh_helper_init(crtc);
-		if (ret)
-			DRM_DEV_DEBUG_KMS(vop2->dev,
-					  "Failed to init %s with SR helpers %d, ignoring\n",
-					  crtc->name, ret);
-
-		if (vp_data->feature & VOP_FEATURE_VIVID_HDR)
+		if (vp_data->feature & (VOP_FEATURE_VIVID_HDR | VOP_FEATURE_DOVI))
 			vop2_crtc_create_hdr_property(vop2, crtc);
 		if (vp_data->feature & VOP_FEATURE_POST_ACM)
 			vop2_crtc_create_post_acm_property(vop2, crtc);
@@ -13583,7 +15957,6 @@ static void vop2_destroy_crtc(struct drm_crtc *crtc)
 {
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 
-	drm_self_refresh_helper_cleanup(crtc);
 	if (vp->hdr_lut_gem_obj)
 		rockchip_gem_free_object(&vp->hdr_lut_gem_obj->base);
 
@@ -13629,6 +16002,25 @@ static int vop2_pd_data_init(struct vop2 *vop2)
 	return 0;
 }
 
+static void vop2_dovi_data_init(struct vop2 *vop2)
+{
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_dovi_core_data *dovi_core_data;
+	struct vop2_dovi_core *dovi_core;
+	int i;
+
+	if (!vop2_data->dovi)
+		return;
+
+	for (i = 0; i < vop2_data->dovi->nr_dovi_cores; i++) {
+		dovi_core = &vop2->dovi_cores[i];
+		dovi_core_data = &vop2_data->dovi->dovi_core_data[i];
+		dovi_core->id = dovi_core_data->id;
+		dovi_core->regs = dovi_core_data->regs;
+		dovi_core->vop2 = vop2;
+	}
+}
+
 static void vop2_dsc_data_init(struct vop2 *vop2)
 {
 	const struct vop2_data *vop2_data = vop2->data;
@@ -13666,6 +16058,8 @@ static int vop2_win_init(struct vop2 *vop2)
 	for (i = 0; i < vop2_data->win_size; i++) {
 		const struct vop2_win_data *win_data = &vop2_data->win[i];
 
+		if (vop2_skip_shared_plane(vop2, win_data->phys_id))
+			continue;
 		win = &vop2->win[num_wins];
 		win->name = win_data->name;
 		win->regs = win_data->regs;
@@ -13697,6 +16091,7 @@ static int vop2_win_init(struct vop2 *vop2)
 		win->axi_yrgb_id = win_data->axi_yrgb_id;
 		win->axi_uv_id = win_data->axi_uv_id;
 		win->possible_vp_mask = win_data->possible_vp_mask;
+		win->reg_done_bit = win_data->reg_done_bit;
 
 		if (win_data->pd_id)
 			win->pd = vop2_find_pd_by_id(vop2, win_data->pd_id);
@@ -13809,69 +16204,136 @@ static void post_buf_empty_work_event(struct work_struct *work)
 	}
 }
 
-/* vop2_layer_phy_id */
-static const char *const vop2_layer_name_list[] = {
-	"Cluster0",
-	"Cluster1",
-	"Esmart0",
-	"Esmart1",
-	"Smart0",
-	"Smart1",
-	"Cluster2",
-	"Cluster3",
-	"Esmart2",
-	"Esmart3",
-};
-
-static char *vop2_plane_mask_to_string(unsigned long mask)
+static void vop2_plane_mask_to_possible_vp_mask(struct vop2 *vop2)
 {
-	return vop2_bitmask_to_string(mask, vop2_layer_name_list,
-				      ARRAY_SIZE(vop2_layer_name_list));
+	const struct vop2_data *vop2_data = vop2->data;
+	struct vop2_video_port *vp;
+	struct vop2_win *win;
+	uint32_t plane_mask;
+	uint32_t nr_planes;
+	uint32_t phys_id;
+	int i, j, k;
+
+	for (i = 0; i < vop2->registered_num_wins; i++) {
+		win = &vop2->win[i];
+		win->possible_vp_mask = 0;
+	}
+
+	for (i = 0; i < vop2_data->nr_vps; i++) {
+		vp = &vop2->vps[i];
+		plane_mask = vp->plane_mask;
+		nr_planes = hweight32(plane_mask);
+
+		for (j = 0; j < nr_planes; j++) {
+			phys_id = ffs(plane_mask) - 1;
+
+			for (k = 0; k < vop2->registered_num_wins; k++) {
+				win = &vop2->win[k];
+				if (win->phys_id == phys_id)
+					win->possible_vp_mask |= BIT(i);
+			}
+
+			plane_mask &= ~BIT(phys_id);
+		}
+	}
 }
 
-static inline const char *vop2_plane_id_to_string(unsigned long phy)
-{
-	if (phy == ROCKCHIP_VOP2_PHY_ID_INVALID)
-		return "INVALID";
-
-	if (WARN_ON(phy >= ARRAY_SIZE(vop2_layer_name_list)))
-		return NULL;
-
-	return vop2_layer_name_list[phy];
-}
-
+/*
+ * The function checks whether the 'rockchip,plane-mask' property assigned
+ * in DTS is valid.
+ */
 static bool vop2_plane_mask_check(struct vop2 *vop2)
 {
 	const struct vop2_data *vop2_data = vop2->data;
+	struct vop2_video_port *vp;
+	struct vop2_win *win;
 	char *full_plane, *current_plane;
-	u32 plane_mask = 0;
-	int i;
+	u32 full_plane_mask = 0, plane_mask = 0, plane_mask_base = 0;
+	u32 phys_id;
+	u32 nr_planes;
+	int primary_plane_id;
+	int i, j;
 
 	/*
-	 * For RK3568 and RK3588, all windows need to be assigned to
-	 * one of all vps, and two of vps can not share the same window.
+	 * If plane_mask is assigned in DTS, then every plane need to be assigned to
+	 * one of all the VPs, and no single plane can be assigned to more than one
+	 * VP.
 	 */
-	if (vop2->version != VOP_VERSION_RK3568 && vop2->version != VOP_VERSION_RK3588)
-		return true;
-
 	for (i = 0; i < vop2_data->nr_vps; i++) {
-		if (plane_mask & vop2->vps[i].plane_mask) {
+		vp = &vop2->vps[i];
+		plane_mask = vp->plane_mask;
+		primary_plane_id = vp->primary_plane_phy_id;
+		nr_planes = hweight32(plane_mask);
+
+		/*
+		 * If the plane mask and primary plane both are assigned in DTS, the
+		 * primary plane should be included in the plane mask of VPx.
+		 */
+		if (plane_mask && primary_plane_id != ROCKCHIP_VOP2_PHY_ID_INVALID &&
+		    !(BIT(primary_plane_id) & plane_mask)) {
+			DRM_WARN("Invalid primary plane %s[0x%lx] for VP%d[plane mask: 0x%08x]\n",
+				 vop2_plane_phys_id_to_string(primary_plane_id),
+				 BIT(primary_plane_id), i, plane_mask);
+			return false;
+		}
+
+		/*
+		 * Every plane assigned to the specific VP should follow the constraints
+		 * of default &vop2_win.possible_vp_mask.
+		 */
+		for (j = 0; j < nr_planes; j++) {
+			phys_id = ffs(plane_mask) - 1;
+			win = vop2_find_win_by_phys_id(vop2, phys_id);
+			if (!win) {
+				DRM_WARN("Invalid plane id %d in VP%d assigned plane mask\n",
+					 phys_id, i);
+				return false;
+			}
+
+			if (!(win->possible_vp_mask & BIT(i))) {
+				DRM_WARN("%s can not attach to VP%d\n",
+					 vop2_plane_phys_id_to_string(phys_id), i);
+				return false;
+			}
+
+			plane_mask &= ~BIT(phys_id);
+		}
+
+		if (full_plane_mask & vop2->vps[i].plane_mask) {
 			DRM_WARN("the same window can't be assigned to two vp\n");
 			return false;
 		}
-		plane_mask |= vop2->vps[i].plane_mask;
+		full_plane_mask |= vop2->vps[i].plane_mask;
 	}
 
-	if (hweight32(plane_mask) != vop2_data->nr_layers ||
-	    plane_mask != vop2_data->plane_mask_base) {
-		full_plane = vop2_plane_mask_to_string(vop2_data->plane_mask_base);
+	/*
+	 * For VOP3, the DTS assignment of plane_mask is not mandatory. If no plane_mask
+	 * assignment, the planes can be switched between different CRTCs according to
+	 * the &drm_plane.possible_crtcs.
+	 */
+	if (is_vop3(vop2) && !full_plane_mask)
+		return true;
+
+	if (vop2->shared_mode_res.shared_mode)
+		plane_mask_base = vop2->shared_mode_res.plane_mask;
+	else
+		plane_mask_base = vop2_data->plane_mask_base;
+
+	if (full_plane_mask != plane_mask_base) {
+		full_plane = vop2_plane_mask_to_string(plane_mask_base);
 		current_plane = vop2_plane_mask_to_string(plane_mask);
-		DRM_WARN("all windows should be assigned, full plane mask: %s[0x%x], current plane mask: %s[0x%x\n]",
+		DRM_WARN("all windows should be assigned, full plane mask: %s[0x%x], current plane mask: %s[0x%x]\n",
 			 full_plane, vop2_data->plane_mask_base, current_plane, plane_mask);
 		kfree(full_plane);
 		kfree(current_plane);
 		return false;
 	}
+
+	/*
+	 * If plane_mask assigned in DTS is valid, then convert it to &vop2_win.possible_vp_mask
+	 * and replace the default one with it.
+	 */
+	vop2_plane_mask_to_possible_vp_mask(vop2);
 
 	return true;
 }
@@ -13911,7 +16373,23 @@ static void vop2_plane_mask_assign(struct vop2 *vop2, struct device_node *vop_ou
 	struct device_node *child;
 	int active_vp_num = 0;
 	int vp_id;
+	int splice_vp_id = -1;
 	int i = 0;
+
+	/*
+	 * For VOP3, users can switch planes between different CRTCs base on the
+	 * &drm_plane.possible_crtcs that exported to the userspace. Therefore,
+	 * there is no need to set the &vop2_video_port.plane_mask and
+	 * &vop2_video_port.primary_plane_phy_id by default, which are used to
+	 * fix the binding relationship between the plane and the CRTC for VOP2.
+	 */
+	if (is_vop3(vop2)) {
+		for (i = 0; i < vop2->data->nr_vps; i++) {
+			vop2->vps[i].plane_mask = 0;
+			vop2->vps[i].primary_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
+		}
+		return;
+	}
 
 	for_each_child_of_node(vop_out_node, child) {
 		if (vop2_get_vp_of_status(child))
@@ -13923,12 +16401,37 @@ static void vop2_plane_mask_assign(struct vop2 *vop2, struct device_node *vop_ou
 	plane_mask = vop2_data->plane_mask;
 	plane_mask += (active_vp_num - 1) * ROCKCHIP_MAX_CRTC;
 
+	i = 0;
 	for_each_child_of_node(vop_out_node, child) {
 		of_property_read_u32(child, "reg", &vp_id);
+
+		if (vp_id == splice_vp_id)
+			continue;
+
 		if (vop2_get_vp_of_status(child)) {
 			vop2->vps[vp_id].plane_mask = vop2_vp_plane_mask_to_bitmap(&plane_mask[i]);
 			vop2->vps[vp_id].primary_plane_phy_id = plane_mask[i].primary_plane_id;
 			i++;
+
+			/*
+			 * For rk3588, the main window should attach to the VP0 while
+			 * the splice window should attach to the VP1 when the display
+			 * mode is over 4k.
+			 * If only one VP is enabled and the plane mask is not assigned
+			 * in DTS, all main windows will be assigned to the enabled VPx,
+			 * and all splice windows will be assigned to the VPx+1, in order
+			 * to ensure that the splice mode work well.
+			 */
+			if (vop2->version == VOP_VERSION_RK3588) {
+				if (active_vp_num == 1) {
+					splice_vp_id = (vp_id + 1) % vop2->data->nr_vps;
+					vop2->vps[splice_vp_id].plane_mask =
+							vop2_vp_plane_mask_to_bitmap(&plane_mask[i]);
+					vop2->vps[splice_vp_id].primary_plane_phy_id =
+							plane_mask[i].primary_plane_id;
+					continue;
+				}
+			}
 		} else {
 			vop2->vps[vp_id].plane_mask = 0;
 			vop2->vps[vp_id].primary_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
@@ -13993,7 +16496,7 @@ static int vop2_devfreq_target(struct device *dev, unsigned long *freq,
 	ret = dev_pm_opp_set_rate(dev, *freq);
 	if (!ret) {
 		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_CLK,
-				 "Set VOP aclk from %ld to %ld\n", vop2->aclk_current_freq, *freq);
+				 "Set VOP aclk from %ld to %ld", vop2->aclk_current_freq, *freq);
 		vop2->aclk_current_freq = *freq;
 		vop2->devfreq->last_status.current_frequency = *freq;
 	}
@@ -14138,7 +16641,7 @@ static int vop2_of_get_gamma_lut(struct vop2 *vop2, struct device_node *dsp_lut_
 	int i = 0, j = 0;
 	int ret = 0;
 
-	if (!vop2->lut_regs || !lut_len)
+	if (!vop2->lut_res.regs || !lut_len)
 		return 0;
 
 	prop = of_find_property(dsp_lut_node, "gamma-lut", &length);
@@ -14205,11 +16708,33 @@ static void vop2_of_get_dsp_lut(struct vop2 *vop2, struct device_node *vp_node, 
 	}
 }
 
+static void vop2_parse_shared_mode_resources(struct vop2 *vop2)
+{
+	struct device *dev = vop2->dev;
+
+	of_property_read_u32(dev->of_node, "rockchip,shared-mode",
+			     &vop2->shared_mode_res.shared_mode);
+	if (vop2->shared_mode_res.shared_mode) {
+		of_property_read_u32(dev->of_node, "rockchip,shared-mode-axi-id",
+				     &vop2->shared_mode_res.axi_id);
+		of_property_read_u32(dev->of_node, "rockchip,shared-mode-vp-mask",
+				     &vop2->shared_mode_res.vp_mask);
+		of_property_read_u32(dev->of_node, "rockchip,shared-mode-plane-mask",
+				     &vop2->shared_mode_res.plane_mask);
+		DRM_DEV_INFO(dev, "Enable shared mode[%d], use axi%d, vp mask:0x%x, plane-mask:0x%x\n",
+			     vop2->shared_mode_res.shared_mode,
+			     vop2->shared_mode_res.axi_id,
+			     vop2->shared_mode_res.vp_mask,
+			     vop2->shared_mode_res.plane_mask);
+	}
+}
+
 static int vop2_bind(struct device *dev, struct device *master, void *data)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	const struct vop2_data *vop2_data;
 	struct drm_device *drm_dev = data;
+	struct rockchip_drm_private *private;
 	struct vop2 *vop2;
 	struct resource *res;
 	size_t alloc_size;
@@ -14241,13 +16766,30 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 	vop2->data = vop2_data;
 	vop2->drm_dev = drm_dev;
 	vop2->version = vop2_data->version;
+	private = drm_dev->dev_private;
+	/*
+	 * 1. RK3566/RK3568/RK3588 VOP different VPs share one overlay logic,
+	 *    so need use ovl lock to make sure they're mutually exclusive;
+	 * 2. RK3528 need to reset the p2i_en bit when POST_BUF_EMPTY at
+	 *    post_buf_empty_work_event(), the vop2_cfg_done() must exclusive
+	 *    with userspace commit new frame.
+	 */
+	private->need_ovl_lock = vop2->version == VOP_VERSION_RK3528 ||
+					vop2->version == VOP_VERSION_RK3568 ||
+					vop2->version == VOP_VERSION_RK3588;
 
 	dev_set_drvdata(dev, vop2);
+	vop2_parse_shared_mode_resources(vop2);
 
 	vop2->support_multi_area = of_property_read_bool(dev->of_node, "support-multi-area");
 	vop2->disable_afbc_win = of_property_read_bool(dev->of_node, "disable-afbc-win");
 	vop2->disable_win_move = of_property_read_bool(dev->of_node, "disable-win-move");
 	vop2->skip_ref_fb = of_property_read_bool(dev->of_node, "skip-ref-fb");
+	vop2->report_iommu_fault = of_property_read_bool(dev->of_node, "rockchip,report-iommu-fault");
+	vop2->report_post_buf_empty = of_property_read_bool(dev->of_node, "rockchip,report-post-buf-empty");
+	vop2->disable_wb = of_property_read_bool(dev->of_node, "rockchip,disable-writeback");
+	vop2->extend_phy_pll_shared_mode = of_property_read_bool(dev->of_node,
+							"rockchip,extend-phy-pll-shared-mode");
 	if (!is_vop3(vop2) ||
 	    vop2->version == VOP_VERSION_RK3528 || vop2->version == VOP_VERSION_RK3562)
 		vop2->merge_irq = true;
@@ -14283,10 +16825,12 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 		DRM_DEV_ERROR(vop2->dev, "failed to get vop2 register byname\n");
 		return -EINVAL;
 	}
-	vop2->res = res;
-	vop2->regs = devm_ioremap_resource(dev, res);
-	if (IS_ERR(vop2->regs))
-		return PTR_ERR(vop2->regs);
+
+	vop2->base_res.regs = devm_ioremap_resource(dev, res);
+	if (IS_ERR(vop2->base_res.regs))
+		return PTR_ERR(vop2->base_res.regs);
+
+	vop2->base_res.res = res;
 	vop2->len = resource_size(res);
 
 	vop2->regsbak = devm_kzalloc(dev, vop2->len, GFP_KERNEL);
@@ -14295,23 +16839,29 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gamma_lut");
 	if (res) {
-		vop2->lut_regs = devm_ioremap_resource(dev, res);
-		if (IS_ERR(vop2->lut_regs))
-			return PTR_ERR(vop2->lut_regs);
+		vop2->lut_res.regs = devm_ioremap_resource(dev, res);
+		if (IS_ERR(vop2->lut_res.regs))
+			return PTR_ERR(vop2->lut_res.regs);
+
+		vop2->lut_res.res = res;
 	}
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "acm_regs");
 	if (res) {
-		vop2->acm_regs = devm_ioremap_resource(dev, res);
-		if (IS_ERR(vop2->acm_regs))
-			return PTR_ERR(vop2->acm_regs);
+		vop2->acm_res.regs = devm_ioremap_resource(dev, res);
+		if (IS_ERR(vop2->acm_res.regs))
+			return PTR_ERR(vop2->acm_res.regs);
+
+		vop2->acm_res.res = res;
 	}
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sharp_regs");
 	if (res) {
-		vop2->sharp_regs = devm_ioremap_resource(dev, res);
-		if (IS_ERR(vop2->sharp_regs))
-			return PTR_ERR(vop2->sharp_regs);
+		vop2->sharp_res.regs = devm_ioremap_resource(dev, res);
+		if (IS_ERR(vop2->sharp_res.regs))
+			return PTR_ERR(vop2->sharp_res.regs);
+
+		vop2->sharp_res.res = res;
 	}
 
 	vop2->sys_grf = syscon_regmap_lookup_by_phandle(dev->of_node, "rockchip,grf");
@@ -14335,6 +16885,24 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 	if (IS_ERR(vop2->pclk)) {
 		DRM_DEV_ERROR(vop2->dev, "failed to get pclk source\n");
 		return PTR_ERR(vop2->pclk);
+	}
+
+	vop2->aclk_dovi = devm_clk_get_optional(vop2->dev, "aclk_dovi");
+	if (IS_ERR(vop2->aclk_dovi)) {
+		DRM_DEV_ERROR(vop2->dev, "failed to get aclk dovi source\n");
+		return PTR_ERR(vop2->aclk_dovi);
+	}
+
+	vop2->aclk_div2_src = devm_clk_get_optional(vop2->dev, "aclk_vop_div2_src");
+	if (IS_ERR(vop2->aclk_div2_src)) {
+		DRM_DEV_ERROR(vop2->dev, "failed to get aclk div2 src\n");
+		return PTR_ERR(vop2->aclk_div2_src);
+	}
+
+	vop2->aclk_root = devm_clk_get_optional(vop2->dev, "aclk_vop_root");
+	if (IS_ERR(vop2->aclk_root)) {
+		DRM_DEV_ERROR(vop2->dev, "failed to get aclk vop root\n");
+		return PTR_ERR(vop2->aclk_root);
 	}
 
 	vop2->ahb_rst = devm_reset_control_get_optional(vop2->dev, "ahb");
@@ -14365,7 +16933,8 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 
 		for_each_child_of_node(vop_out_node, child) {
 			u32 plane_mask = 0;
-			u32 primary_plane_phy_id = 0;
+			u32 primary_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
+			u32 reserved_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
 			u32 vp_id = 0;
 			u32 val = 0;
 
@@ -14373,12 +16942,19 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 			of_property_read_u32(child, "rockchip,primary-plane", &primary_plane_phy_id);
 			of_property_read_u32(child, "reg", &vp_id);
 
+			if (vop2_skip_shared_vp(vop2, vp_id))
+				continue;
 			vop2->vps[vp_id].plane_mask = plane_mask;
 			if (plane_mask)
 				vop2->vps[vp_id].primary_plane_phy_id = primary_plane_phy_id;
 			else
 				vop2->vps[vp_id].primary_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
-
+			if (!of_property_read_u32(child, "rockchip,reserved-plane", &reserved_plane_phy_id)) {
+				vop2->vps[vp_id].reserved_plane_phy_id = reserved_plane_phy_id;
+				vop2->enable_reserved_plane = true;
+			} else {
+				vop2->vps[vp_id].reserved_plane_phy_id = ROCKCHIP_VOP2_PHY_ID_INVALID;
+			}
 			vop2->vps[vp_id].xmirror_en = of_property_read_bool(child, "xmirror-enable");
 
 			ret = of_clk_set_defaults(child, false);
@@ -14418,10 +16994,12 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 		}
 
 		for (i = 0; i < vop2->data->nr_vps; i++) {
+			if (vop2_skip_shared_vp(vop2, i))
+				continue;
 			plane_mask_string = vop2_plane_mask_to_string(vop2->vps[i].plane_mask);
 			DRM_DEV_INFO(dev, "vp%d assign plane mask: %s[0x%x], primary plane phy id: %s[%d]\n",
 				     i, plane_mask_string, vop2->vps[i].plane_mask,
-				     vop2_plane_id_to_string(vop2->vps[i].primary_plane_phy_id),
+				     vop2_plane_phys_id_to_string(vop2->vps[i].primary_plane_phy_id),
 				     vop2->vps[i].primary_plane_phy_id);
 			kfree(plane_mask_string);
 		}
@@ -14438,6 +17016,31 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 		INIT_WORK(&vop2->post_buf_empty_work, post_buf_empty_work_event);
 	}
 
+	vop2_dovi_data_init(vop2);
+	vop2_dsc_data_init(vop2);
+
+	registered_num_crtcs = vop2_create_crtc(vop2, enabled_vp_mask);
+	if (registered_num_crtcs <= 0)
+		return -ENODEV;
+
+	ret = vop2_gamma_init(vop2);
+	if (ret)
+		return ret;
+	vop2_clk_init(vop2);
+	vop2_cubic_lut_init(vop2);
+	if (!vop2->disable_wb)
+		vop2_wb_connector_init(vop2, registered_num_crtcs);
+	rockchip_drm_dma_init_device(drm_dev, vop2->dev);
+	pm_runtime_enable(&pdev->dev);
+	rockchip_vop2_devfreq_init(vop2);
+
+	/**
+	 * At MOS environment, the irq handle may be triggered immediately
+	 * after request irq, the irq handle maybe access vop2 memory, e.g.,
+	 * vop3_vp_isr() -> vop2_wb_handler() access vop2->wb->regs,
+	 * so move devm_request_irq() to the end of this function to make sure
+	 * vop2 is initialized.
+	 */
 	if (vop2->merge_irq == false)
 		ret = devm_request_irq(dev, vop2->irq, vop3_sys_isr, IRQF_SHARED, dev_name(dev), vop2);
 	else
@@ -14445,11 +17048,13 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 	if (ret)
 		return ret;
 
-	vop2_dsc_data_init(vop2);
-
-	registered_num_crtcs = vop2_create_crtc(vop2, enabled_vp_mask);
-	if (registered_num_crtcs <= 0)
-		return -ENODEV;
+	if (vop2->shared_mode_res.shared_mode == ROCKCHIP_VOP2_SHARED_MODE_PRIMARY) {
+		vop2->virtual_irq = platform_get_irq_byname(pdev, "vop-virtual-irq");
+		if (vop2->virtual_irq < 0) {
+			DRM_DEV_ERROR(dev, "cannot find vop2 virtual_irq: %d\n", vop2->virtual_irq);
+			return vop2->virtual_irq;
+		}
+	}
 
 	if (vop2->merge_irq == false) {
 		struct drm_crtc *crtc;
@@ -14458,6 +17063,8 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 		drm_for_each_crtc(crtc, drm_dev) {
 			struct vop2_video_port *vp = to_vop2_video_port(crtc);
 
+			if (vop2_skip_shared_vp(vop2, vp->id))
+				continue;
 			snprintf(irq_name, sizeof(irq_name), "vop-vp%d", vp->id);
 
 			vp->irq = platform_get_irq_byname(pdev, irq_name);
@@ -14473,16 +17080,6 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 			}
 		}
 	}
-
-	ret = vop2_gamma_init(vop2);
-	if (ret)
-		return ret;
-	vop2_clk_init(vop2);
-	vop2_cubic_lut_init(vop2);
-	vop2_wb_connector_init(vop2, registered_num_crtcs);
-	rockchip_drm_dma_init_device(drm_dev, vop2->dev);
-	pm_runtime_enable(&pdev->dev);
-	rockchip_vop2_devfreq_init(vop2);
 
 	return 0;
 }

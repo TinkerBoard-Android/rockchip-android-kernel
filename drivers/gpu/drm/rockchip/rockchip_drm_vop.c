@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (C) Fuzhou Rockchip Electronics Co.Ltd
+ * Copyright (C) Rockchip Electronics Co., Ltd.
  * Author:Mark Yao <mark.yao@rock-chips.com>
  */
 
 #include <linux/clk.h>
 #include <linux/component.h>
-#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/fixp-arith.h>
 #include <linux/iopoll.h>
@@ -37,8 +36,8 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_probe_helper.h>
-#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/drm_writeback.h>
 
 #ifdef CONFIG_DRM_ANALOGIX_DP
 #include <drm/bridge/analogix_dp.h>
@@ -105,6 +104,9 @@
 #define VOP_CTRL_SET(x, name, v) \
 		REG_SET(x, name, 0, (x)->data->ctrl->name, v, false)
 
+#define VOP_CTRL_SET2(x, ctrl, name, v) \
+		REG_SET(x, name, 0, ctrl->regs->name, v, false)
+
 #define VOP_INTR_GET(vop, name) \
 		vop_read_reg(vop, 0, &vop->data->ctrl->name)
 
@@ -113,6 +115,12 @@
 			v, false)
 #define VOP_INTR_SET_MASK(vop, name, mask, v) \
 		REG_SET_MASK(vop, name, 0, vop->data->intr->name, \
+			     mask, v, false)
+
+#define VOP_INTR_SET2(vop, intr, name, v) \
+		REG_SET(vop, name, 0, intr->name, v, false)
+#define VOP_INTR_SET_MASK2(vop, intr, name, mask, v) \
+		REG_SET_MASK(vop, name, 0, intr->name, \
 			     mask, v, false)
 
 #define VOP_REG_SET(vop, group, name, v) \
@@ -133,10 +141,27 @@
 		VOP_INTR_SET_MASK(vop, name, mask, reg); \
 	} while (0)
 #define VOP_INTR_GET_TYPE(vop, name, type) \
-		vop_get_intr_type(vop, &vop->data->intr->name, type)
+		vop_get_intr_type(vop, vop->data->intr, &vop->data->intr->name, type)
+
+#define VOP_INTR_SET_TYPE2(vop, intr, name, type, v) \
+	do { \
+		int i, reg = 0, mask = 0; \
+		for (i = 0; i < intr->nintrs; i++) { \
+			if (intr->intrs[i] & type) { \
+				reg |= (v) << i; \
+				mask |= 1 << i; \
+			} \
+		} \
+		VOP_INTR_SET_MASK2(vop, intr, name, mask, reg); \
+	} while (0)
+#define VOP_INTR_GET_TYPE2(vop, intr, name, type) \
+		vop_get_intr_type(vop, intr, &intr->name, type)
 
 #define VOP_CTRL_GET(x, name) \
 		vop_read_reg(x, 0, &vop->data->ctrl->name)
+
+#define VOP_CTRL_GET2(x, ctrl, name) \
+		vop_read_reg(x, 0, &ctrl->regs->name)
 
 #define VOP_WIN_GET(vop, win, name) \
 		vop_read_reg(vop, win->offset, &VOP_WIN_NAME(win, name))
@@ -156,6 +181,7 @@
 
 #define to_vop_win(x) container_of(x, struct vop_win, base)
 #define to_vop_plane_state(x) container_of(x, struct vop_plane_state, base)
+#define to_wb_state(x) container_of(x, struct vop_wb_connector_state, base)
 #define AFBC_Y2R_COLOR_TRANSFORM (1 << 4)
 
 enum vop_pending {
@@ -189,7 +215,6 @@ struct vop_plane_state {
 	unsigned long offset;
 	int pdaf_data_type;
 	bool async_commit;
-	struct vop_dump_list *planlist;
 };
 
 struct vop_win {
@@ -222,6 +247,30 @@ struct vop_win {
 	struct drm_property *name_prop;
 };
 
+struct vop_wb {
+	struct drm_writeback_connector conn;
+	const struct vop_wb_regs *regs;
+};
+
+enum vop_wb_format {
+	VOP_WB_ARGB8888,
+	VOP_WB_RGB888,
+	VOP_WB_RGB565,
+	VOP_WB_YUV420SP = 4,
+	VOP_WB_INVALID = -1,
+};
+
+struct vop_wb_connector_state {
+	struct drm_connector_state base;
+	dma_addr_t yrgb_addr;
+	dma_addr_t uv_addr;
+	enum vop_wb_format format;
+	bool xgt2_en;
+	uint16_t scale_x_factor;
+	uint8_t scale_x_en;
+	uint8_t scale_y_en;
+};
+
 struct vop {
 	struct rockchip_crtc rockchip_crtc;
 	struct device *dev;
@@ -234,12 +283,16 @@ struct vop {
 	struct drm_property *feature_prop;
 
 	bool is_iommu_enabled;
-	bool is_iommu_needed;
 	bool is_enabled;
 	bool support_multi_area;
 
 	bool aclk_rate_reset;
 	unsigned long aclk_rate;
+
+	/**
+	 * @enabled_win_mask: Bitmask of enabled wins attached to the VOP
+	 */
+	uint32_t enabled_win_mask;
 
 	u32 version;
 	u32 background;
@@ -273,6 +326,7 @@ struct vop {
 	/* physical map length of vop register */
 	uint32_t len;
 
+	struct resource *lut_res;
 	void __iomem *lut_regs;
 	u32 *lut;
 	u32 lut_len;
@@ -304,6 +358,13 @@ struct vop {
 	struct rockchip_dclk_pll *pll;
 
 	struct rockchip_mcu_timing mcu_timing;
+	struct rockchip_mcu_timing mcu_bypass_timing;
+
+	/**
+	 * @wb_en: write back enabled
+	 */
+	bool wb_en;
+	struct vop_wb wb;
 
 	struct vop_win win[];
 };
@@ -391,6 +452,15 @@ static inline uint32_t vop_read_reg(struct vop *vop, uint32_t base,
 	return (vop_readl(vop, base + reg->offset) >> reg->shift) & reg->mask;
 }
 
+static inline void vop_write_reg_uncached(struct vop *vop, const struct vop_reg *reg, uint32_t v)
+{
+	uint32_t offset = reg->offset;
+	uint32_t cached_val = vop->regsbak[offset >> 2];
+
+	v = (cached_val & ~(reg->mask << reg->shift)) | ((v & reg->mask) << reg->shift);
+	writel(v, vop->regs + offset);
+}
+
 static inline void vop_mask_write(struct vop *vop, uint32_t offset,
 				  uint32_t mask, uint32_t shift, uint32_t v,
 				  bool write_mask, bool relaxed)
@@ -422,15 +492,15 @@ vop_get_win_phy(struct vop_win *win, const struct vop_reg *reg)
 	return win->phy;
 }
 
-static inline uint32_t vop_get_intr_type(struct vop *vop,
+static inline uint32_t vop_get_intr_type(struct vop *vop, const struct vop_intr *intr,
 					 const struct vop_reg *reg, int type)
 {
 	uint32_t i, ret = 0;
 	uint32_t regs = vop_read_reg(vop, 0, reg);
 
-	for (i = 0; i < vop->data->intr->nintrs; i++) {
-		if ((type & vop->data->intr->intrs[i]) && (regs & 1 << i))
-			ret |= vop->data->intr->intrs[i];
+	for (i = 0; i < intr->nintrs; i++) {
+		if ((type & intr->intrs[i]) && (regs & 1 << i))
+			ret |= intr->intrs[i];
 	}
 
 	return ret;
@@ -531,6 +601,13 @@ static inline void vop_cfg_done(struct vop *vop)
 	VOP_CTRL_SET(vop, cfg_done, 1);
 }
 
+static inline void vop_wb_cfg_done(struct vop *vop)
+{
+	struct vop_wb *wb = &vop->wb;
+
+	VOP_CTRL_SET2(vop, wb, cfg_done, 1);
+}
+
 static bool vop_is_allwin_disabled(struct vop *vop)
 {
 	int i;
@@ -547,6 +624,7 @@ static bool vop_is_allwin_disabled(struct vop *vop)
 
 static void vop_win_disable(struct vop *vop, struct vop_win *win)
 {
+	vop->enabled_win_mask &= ~BIT(win->win_id);
 	/*
 	 * FIXUP: some of the vop scale would be abnormal after windows power
 	 * on/off so deinit scale to scale_none mode.
@@ -673,8 +751,6 @@ static int vop_convert_afbc_format(uint32_t format)
 		DRM_WARN_ONCE("unsupported AFBC format[%08x]\n", format);
 		return -EINVAL;
 	}
-
-	return -EINVAL;
 }
 
 static bool is_uv_swap(uint32_t bus_format, uint32_t output_mode)
@@ -810,6 +886,23 @@ static inline bool rockchip_afbc(struct drm_plane *plane, u64 modifier)
 	return rockchip_drm_is_afbc(plane, modifier);
 }
 
+static enum vop_wb_format vop_convert_wb_format(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_ARGB8888:
+		return VOP_WB_ARGB8888;
+	case DRM_FORMAT_RGB888:
+		return VOP_WB_RGB888;
+	case DRM_FORMAT_RGB565:
+		return VOP_WB_RGB565;
+	case DRM_FORMAT_NV12:
+		return VOP_WB_YUV420SP;
+	default:
+		DRM_ERROR("unsupported wb format[%p4cc]\n", &format);
+		return VOP_WB_INVALID;
+	}
+}
+
 static uint16_t scl_vop_cal_scale(enum scale_mode mode, uint32_t src,
 				  uint32_t dst, bool is_horizontal,
 				  int vsu_mode, int *vskiplines)
@@ -867,7 +960,8 @@ static void scl_vop_cal_scl_fac(struct vop *vop, const struct vop_win *win,
 	if (!win->phy->scl)
 		return;
 
-	if ((adjusted_mode->flags & DRM_MODE_FLAG_INTERLACE) && vop->version == VOP_VERSION(2, 2)) {
+	if ((adjusted_mode->flags & DRM_MODE_FLAG_INTERLACE) &&
+	    vop->version == VOP_VERSION_RK3036) {
 		VOP_SCL_SET(vop, win, scale_yrgb_x, ((src_w << 12) / dst_w));
 		VOP_SCL_SET(vop, win, scale_yrgb_y, ((src_h << 12) / dst_h));
 		if (is_yuv) {
@@ -1456,6 +1550,356 @@ static void vop_core_clks_disable(struct vop *vop)
 	clk_disable(vop->hclk);
 }
 
+static void vop_wb_connector_reset(struct drm_connector *connector)
+{
+	struct vop_wb_connector_state *wb_state;
+
+	if (connector->state) {
+		__drm_atomic_helper_connector_destroy_state(connector->state);
+		kfree(connector->state);
+		connector->state = NULL;
+	}
+
+	wb_state = kzalloc(sizeof(*wb_state), GFP_KERNEL);
+	if (wb_state)
+		__drm_atomic_helper_connector_reset(connector, &wb_state->base);
+}
+
+static enum drm_connector_status
+vop_wb_connector_detect(struct drm_connector *connector, bool force)
+{
+	return connector_status_connected;
+}
+
+static void vop_wb_connector_destroy(struct drm_connector *connector)
+{
+	drm_connector_cleanup(connector);
+}
+
+static struct drm_connector_state *
+vop_wb_connector_duplicate_state(struct drm_connector *connector)
+{
+	struct vop_wb_connector_state *wb_state;
+
+	if (WARN_ON(!connector->state))
+		return NULL;
+
+	wb_state = kzalloc(sizeof(*wb_state), GFP_KERNEL);
+	if (!wb_state)
+		return NULL;
+
+	__drm_atomic_helper_connector_duplicate_state(connector, &wb_state->base);
+
+	return &wb_state->base;
+}
+
+static const struct drm_connector_funcs vop_wb_connector_funcs = {
+	.reset = vop_wb_connector_reset,
+	.detect = vop_wb_connector_detect,
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = vop_wb_connector_destroy,
+	.atomic_duplicate_state = vop_wb_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static int vop_wb_connector_get_modes(struct drm_connector *connector)
+{
+	return 0;
+}
+
+static enum drm_mode_status
+vop_wb_connector_mode_valid(struct drm_connector *connector,
+			    struct drm_display_mode *mode)
+{
+
+	struct drm_writeback_connector *wb_conn;
+	struct vop_wb *wb;
+	struct vop *vop;
+	int w, h;
+
+	wb_conn = container_of(connector, struct drm_writeback_connector, base);
+	wb = container_of(wb_conn, struct vop_wb, conn);
+	vop = container_of(wb, struct vop, wb);
+	w = mode->hdisplay;
+	h = mode->vdisplay;
+
+	if (w > vop->data->wb->max_output.width)
+		return MODE_BAD_HVALUE;
+
+	if (h > vop->data->wb->max_output.height)
+		return MODE_BAD_VVALUE;
+
+	return MODE_OK;
+}
+
+#define VOP_WB_BILI_SCL_FAC_CHECK(src, dst, fac)	\
+				(fac * (dst - 1) >> 12 < (src - 1))
+
+static uint16_t vop_wb_scale_down_factor(uint32_t src, uint32_t dst)
+{
+	uint32_t fac = 0;
+	int i = 0;
+
+	/*
+	 * A workaround to avoid zero div.
+	 */
+	if (dst < 2)
+		dst = 2;
+
+	fac = scl_cal_scale2(src, dst);
+	for (i = 0; i < 100; i++) {
+		if (VOP_WB_BILI_SCL_FAC_CHECK(src, dst, fac))
+			break;
+		fac -= 1;
+		DRM_DEBUG("down fac cali: src:%d, dst:%d, fac:0x%x\n", src, dst, fac);
+	}
+
+	return fac;
+}
+
+static inline bool
+vop_wb_connector_changed_only(struct drm_crtc_state *cstate, struct drm_connector *conn)
+{
+	struct drm_crtc_state *old_state;
+	u32 changed_connectors;
+
+	old_state = drm_atomic_get_old_crtc_state(cstate->state, cstate->crtc);
+	changed_connectors = cstate->connector_mask ^ old_state->connector_mask;
+
+	return BIT(drm_connector_index(conn)) == changed_connectors;
+}
+
+static int vop_wb_encoder_atomic_check(struct drm_encoder *encoder,
+				struct drm_crtc_state *cstate,
+				struct drm_connector_state *conn_state)
+{
+	struct vop_wb_connector_state *wb_state = to_wb_state(conn_state);
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(cstate);
+	struct drm_crtc *crtc = cstate->crtc;
+	struct vop *vop = to_vop(crtc);
+	struct drm_framebuffer *fb;
+	struct drm_gem_object *obj, *uv_obj;
+	struct rockchip_gem_object *rk_obj, *rk_uv_obj;
+	uint32_t src_width;
+
+	/*
+	 * No need for a full modested when the only connector changed is the
+	 * writeback connector.
+	 */
+	if (cstate->connectors_changed &&
+	    vop_wb_connector_changed_only(cstate, conn_state->connector)) {
+		cstate->connectors_changed = false;
+		drm_dbg(crtc->dev,
+			"VOP force change connectors_changed to false when only wb changed\n");
+	}
+
+	if (!conn_state->writeback_job || !conn_state->writeback_job->fb)
+		return 0;
+
+	fb = conn_state->writeback_job->fb;
+	DRM_DEV_DEBUG(vop->dev, "%d x % d\n", fb->width, fb->height);
+
+	if (!fb->format->is_yuv && is_yuv_output(vcstate->bus_format)) {
+		DRM_ERROR("YUV2RGB is not supported by writeback\n");
+		return -EINVAL;
+	}
+
+	if ((fb->width > cstate->mode.hdisplay) || (fb->width * 4 < cstate->mode.hdisplay) ||
+	    ((fb->height < cstate->mode.vdisplay) &&
+	    (fb->height != (cstate->mode.vdisplay >> 1)))) {
+		drm_dbg_kms(crtc->dev, "Invalid framebuffer size %ux%u, Only support up to 1/4 x scale down and 1/2 y scale down\n",
+			    fb->width, fb->height);
+		return -EINVAL;
+	}
+
+	wb_state->xgt2_en = fb->width * 2 < cstate->mode.hdisplay;
+	src_width = wb_state->xgt2_en ? cstate->mode.hdisplay / 2 : cstate->mode.hdisplay;
+	wb_state->scale_x_factor = vop_wb_scale_down_factor(src_width, fb->width);
+	wb_state->scale_x_en = (fb->width < cstate->mode.hdisplay) ? 1 : 0;
+	wb_state->scale_y_en = (fb->height < cstate->mode.vdisplay) ? 1 : 0;
+
+	wb_state->format = vop_convert_wb_format(fb->format->format);
+	if (wb_state->format < 0) {
+		drm_dbg_kms(crtc->dev, "Invalid pixel format %p4cc\n", &fb->format->format);
+		return -EINVAL;
+	}
+
+	obj = fb->obj[0];
+	rk_obj = to_rockchip_obj(obj);
+	wb_state->yrgb_addr = rk_obj->dma_addr + fb->offsets[0];
+
+	if (fb->format->is_yuv) {
+		uv_obj = fb->obj[1];
+		rk_uv_obj = to_rockchip_obj(uv_obj);
+
+		wb_state->uv_addr = rk_uv_obj->dma_addr + fb->offsets[1];
+	}
+
+	return 0;
+}
+
+static void vop_wb_encoder_atomic_disable(struct drm_encoder *encoder,
+					  struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc = encoder->crtc;
+
+	if (!crtc->state->active_changed && !crtc->state->mode_changed) {
+		crtc->state->connectors_changed = false;
+		drm_dbg(crtc->dev,
+			"VOP force change connectors_changed to false when disable wb\n");
+	}
+}
+
+static const struct drm_encoder_helper_funcs vop_wb_encoder_helper_funcs = {
+	.atomic_check = vop_wb_encoder_atomic_check,
+	.atomic_disable = vop_wb_encoder_atomic_disable,
+};
+
+static const struct drm_connector_helper_funcs vop_wb_connector_helper_funcs = {
+	.get_modes = vop_wb_connector_get_modes,
+	.mode_valid = vop_wb_connector_mode_valid,
+};
+
+static int vop_wb_connector_init(struct vop *vop)
+{
+	const struct vop_data *vop_data = vop->data;
+	struct drm_crtc *crtc = &vop->rockchip_crtc.crtc;
+	int ret;
+
+	if (!vop_data->wb)
+		return 0;
+
+	vop->wb.regs = vop_data->wb->regs;
+	vop->wb.conn.encoder.possible_crtcs = drm_crtc_mask(crtc);
+	drm_connector_helper_add(&vop->wb.conn.base, &vop_wb_connector_helper_funcs);
+
+	ret = drm_writeback_connector_init(vop->drm_dev, &vop->wb.conn,
+					   &vop_wb_connector_funcs,
+					   &vop_wb_encoder_helper_funcs,
+					   vop_data->wb->formats,
+					   vop_data->wb->nformats,
+					   vop->wb.conn.encoder.possible_crtcs);
+	if (ret)
+		DRM_DEV_ERROR(vop->dev, "writeback connector init failed\n");
+
+	return ret;
+}
+
+static void vop_wb_connector_destory(struct vop *vop)
+{
+	const struct vop_data *vop_data = vop->data;
+
+	if (!vop_data->wb)
+		return;
+
+	drm_encoder_cleanup(&vop->wb.conn.encoder);
+	drm_connector_cleanup(&vop->wb.conn.base);
+}
+
+static void vop_wb_irqs_enable(struct vop *vop)
+{
+	const struct vop_data *vop_data = vop->data;
+	const struct vop_intr *intr = vop_data->wb_intr;
+	uint32_t irqs = VOPL_WB_UV_FIFO_FULL_INTR | VOPL_WB_YRGB_FIFO_FULL_INTR |
+			VOPL_WB_COMPLETE_INTR;
+
+	VOP_INTR_SET_TYPE2(vop, intr, enable, irqs, 1);
+}
+
+static uint32_t vop_read_and_clear_wb_irqs(struct vop *vop)
+{
+	const struct vop_data *vop_data = vop->data;
+	const struct vop_intr *intr = vop_data->wb_intr;
+	uint32_t irqs = VOPL_WB_UV_FIFO_FULL_INTR | VOPL_WB_YRGB_FIFO_FULL_INTR |
+			VOPL_WB_COMPLETE_INTR;
+	uint32_t val, ret;
+
+	if (!intr)
+		return 0;
+
+	val = VOP_INTR_GET_TYPE2(vop, intr, status, irqs);
+	ret = val;
+
+	/* For RV1126B, it should use VOPL_WB_YRGB_FIFO_FULL_INTR to
+	 * clear all wb interrupt.
+	 */
+	if (vop->version == VOP_VERSION_RV1126B)
+		val |= VOPL_WB_YRGB_FIFO_FULL_INTR;
+
+	if (val)
+		VOP_INTR_SET_TYPE2(vop, intr, clear, val, 1);
+
+	return ret;
+}
+
+static void vop_wb_commit(struct drm_crtc *crtc)
+{
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct vop *vop = to_vop(crtc);
+	struct vop_wb *wb = &vop->wb;
+	struct drm_writeback_connector *wb_conn = &wb->conn;
+	struct drm_connector_state *conn_state = wb_conn->base.state;
+	struct vop_wb_connector_state *wb_state;
+	uint32_t fifo_throd;
+	uint8_t r2y;
+
+	if (!conn_state)
+		return;
+	wb_state = to_wb_state(conn_state);
+
+	if (conn_state->writeback_job && conn_state->writeback_job->fb) {
+		struct drm_framebuffer *fb = conn_state->writeback_job->fb;
+
+		rockchip_drm_dbg(vop->dev, VOP_DEBUG_WB,
+				 "Enable wb %ux%u fmt: %u pitches: %d addr: %pad",
+				 fb->width, fb->height, wb_state->format,
+				 fb->pitches[0], &wb_state->yrgb_addr);
+
+		drm_writeback_queue_job(wb_conn, conn_state);
+		if (!vop->enabled_win_mask) {
+			drm_warn(vop->drm_dev, "Writeback can not work when all plane are disabled!");
+			drm_writeback_signal_completion(&vop->wb.conn, 0);
+			return;
+		}
+
+		fifo_throd = fb->pitches[0] >> 4;
+		if (fifo_throd > vop->data->wb->fifo_depth)
+			fifo_throd = vop->data->wb->fifo_depth;
+		r2y = !vcstate->yuv_overlay && fb->format->is_yuv;
+
+		VOP_CTRL_SET2(vop, wb, format, wb_state->format);
+		VOP_CTRL_SET2(vop, wb, yrgb_mst, wb_state->yrgb_addr);
+		VOP_CTRL_SET2(vop, wb, uv_mst, wb_state->uv_addr);
+		VOP_CTRL_SET2(vop, wb, fifo_throd, fifo_throd);
+		VOP_CTRL_SET2(vop, wb, xgt2_en, wb_state->xgt2_en);
+		VOP_CTRL_SET2(vop, wb, scale_x_factor, wb_state->scale_x_factor);
+		VOP_CTRL_SET2(vop, wb, scale_x_en, wb_state->scale_x_en);
+		VOP_CTRL_SET2(vop, wb, scale_y_en, wb_state->scale_y_en);
+		VOP_CTRL_SET2(vop, wb, r2y_en, r2y);
+
+		VOP_CTRL_SET2(vop, wb, act_width, fb->width - 1);
+		VOP_CTRL_SET2(vop, wb, vir_stride, fb->pitches[0] >> 2);
+		VOP_CTRL_SET2(vop, wb, vir_stride_en, 1);
+		VOP_CTRL_SET2(vop, wb, post_empty_stop_en, 1);
+
+		/* RV1126B support one-shot mode */
+		VOP_CTRL_SET2(vop, wb, one_frame_mode, 1);
+
+		/* In one-shot mode, enable bit will auto clear */
+		vop_write_reg_uncached(vop, &wb->regs->enable, 1);
+
+		vop_wb_irqs_enable(vop);
+	}
+}
+
+static void __maybe_unused vop_wb_disable(struct vop *vop)
+{
+	struct vop_wb *wb = &vop->wb;
+
+	VOP_CTRL_SET2(vop, wb, enable, 0);
+	vop_wb_cfg_done(vop);
+}
+
 static void vop_crtc_load_lut(struct drm_crtc *crtc)
 {
 	struct vop *vop = to_vop(crtc);
@@ -1658,6 +2102,8 @@ err_disable_hclk:
 static void vop_initial(struct drm_crtc *crtc)
 {
 	struct vop *vop = to_vop(crtc);
+	const struct vop_data *vop_data = vop->data;
+	struct vop_wb *wb = &vop->wb;
 	int i;
 
 	vop_power_enable(crtc);
@@ -1682,9 +2128,15 @@ static void vop_initial(struct drm_crtc *crtc)
 	VOP_CTRL_SET(vop, afbdc_en, 0);
 	vop_enable_debug_irq(crtc);
 
-	if (vop->version == VOP_VERSION(2, 0xd)) {
+	if (vop->version == VOP_VERSION_RK3576_LITE) {
 		VOP_GRF_SET(vop, grf, grf_vopl_sel, 1);
 		VOP_CTRL_SET(vop, enable, 1);
+	}
+
+	if (vop_data->wb) {
+		VOP_CTRL_SET2(vop, wb, axi_yrgb_id, vop_data->wb->axi_yrgb_id);
+		VOP_CTRL_SET2(vop, wb, axi_uv_id, vop_data->wb->axi_uv_id);
+		vop_wb_cfg_done(vop);
 	}
 }
 
@@ -1693,8 +2145,17 @@ static void vop_crtc_atomic_disable_for_psr(struct drm_crtc *crtc,
 {
 	struct vop *vop = to_vop(crtc);
 
-	vop_disable_all_planes(vop);
-	drm_crtc_vblank_off(crtc);
+	/*
+	 * For mcu interface, if mcu_hold_mode is enabled, the wins will stop
+	 * accessing DDR and the interface will also stop output.
+	 *
+	 * In addition, the regs operations in vop_disable_all_planes() will
+	 * not take effect when the mcu_hold_mode is enabled.
+	 */
+	if (vop->mcu_timing.mcu_pix_total)
+		VOP_CTRL_SET(vop, mcu_hold_mode, 1);
+	else
+		vop_disable_all_planes(vop);
 	vop->aclk_rate = clk_get_rate(vop->aclk);
 	clk_set_rate(vop->aclk, vop->aclk_rate / 3);
 	vop->aclk_rate_reset = true;
@@ -1705,6 +2166,7 @@ static void vop_crtc_atomic_disable(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *old_state = drm_atomic_get_old_crtc_state(state, crtc);
 	struct vop *vop = to_vop(crtc);
+	struct rockchip_crtc_state *s = to_rockchip_crtc_state(crtc->state);
 	int sys_status = drm_crtc_index(crtc) ?
 				SYS_STATUS_LCDC1 : SYS_STATUS_LCDC0;
 	unsigned long status;
@@ -1717,6 +2179,10 @@ static void vop_crtc_atomic_disable(struct drm_crtc *crtc,
 	}
 
 	vop_lock(vop);
+	if (s->hold_mode) {
+		VOP_CTRL_SET(vop, edpi_te_en, 0);
+		VOP_CTRL_SET(vop, edpi_ctrl_mode, 0);
+	}
 	VOP_CTRL_SET(vop, reg_done_frm, 1);
 	VOP_CTRL_SET(vop, dsp_interlace, 0);
 	drm_crtc_vblank_off(crtc);
@@ -1852,6 +2318,7 @@ static int vop_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 
 	vop_plane_state->zpos = new_plane_state->zpos;
+	vop_plane_state->global_alpha = new_plane_state->alpha >> 8;
 	vop_plane_state->blend_mode = new_plane_state->pixel_blend_mode;
 
 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
@@ -1937,6 +2404,20 @@ static int vop_plane_atomic_check(struct drm_plane *plane,
 				      new_plane_state->rotation);
 			return -EINVAL;
 		}
+
+		/* RK3399 AFBC act_h must aligned as 16 line */
+		if (vop->version == VOP_VERSION_RK3399_BIG) {
+			u32 old_act_h = drm_rect_height(src) >> 16;
+
+			if (!IS_ALIGNED(old_act_h, 16)) {
+				u32 aligned_act_h = ALIGN_DOWN(old_act_h, 16);
+
+				src->y2 = ((src->y1 >> 16) + aligned_act_h) << 16;
+
+				DRM_DEBUG_KMS("Win%d afbc act_h:%d isn't aligned as 16, so change to: %d\n",
+					      win->win_id, old_act_h, aligned_act_h);
+			}
+		}
 	}
 
 	offset = (src->x1 >> 16) * fb->format->cpp[0];
@@ -1973,16 +2454,12 @@ static void vop_plane_atomic_disable(struct drm_plane *plane,
 									   plane);
 	struct vop_win *win = to_vop_win(plane);
 	struct vop *vop = to_vop(old_state->crtc);
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	struct vop_plane_state *vop_plane_state =
-					to_vop_plane_state(plane->state);
-#endif
 
 	if (!old_state->crtc)
 		return;
 
-	rockchip_drm_dbg(vop->dev, VOP_DEBUG_PLANE, "disable win%d-area%d by %s\n",
-			 win->win_id, win->area_id, current->comm);
+	rockchip_drm_dbg_thread_info(vop->dev, VOP_DEBUG_PLANE, "disable win%d-area%d",
+				     win->win_id, win->area_id);
 
 	spin_lock(&vop->reg_lock);
 
@@ -1993,14 +2470,8 @@ static void vop_plane_atomic_disable(struct drm_plane *plane,
 	 * vop will access the freed memory lead to iommu pagefault.
 	 * so we add this reset to workaround.
 	 */
-	if (VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) == 5 &&
-	    win->win_id == 2)
+	if (vop->version == VOP_VERSION_PX30_LITE && win->win_id == 2)
 		VOP_WIN_SET(vop, win, yrgb_mst, 0);
-
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	kfree(vop_plane_state->planlist);
-	vop_plane_state->planlist = NULL;
-#endif
 
 	spin_unlock(&vop->reg_lock);
 }
@@ -2093,23 +2564,6 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 	int is_yuv = fb->format->is_yuv;
 	bool afbc_en = false;
 
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	struct vop_dump_list *planlist;
-	unsigned long num_pages;
-	struct page **pages;
-	struct drm_gem_object *obj;
-	struct rockchip_gem_object *rk_obj;
-
-	num_pages = 0;
-	pages = NULL;
-	obj = fb->obj[0];
-	rk_obj = to_rockchip_obj(obj);
-	if (rk_obj) {
-		num_pages = rk_obj->num_pages;
-		pages = rk_obj->pages;
-	}
-#endif
-
 	/*
 	 * can't update plane when vop is disabled.
 	 */
@@ -2146,7 +2600,10 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 			dsp_h = 4;
 		actual_h = dsp_h * actual_h / drm_rect_height(dest);
 	}
-	if ((vop->version == VOP_VERSION(2, 2) || vop->version == VOP_VERSION(2, 0xd)) &&
+	if ((vop->version == VOP_VERSION_RK3036 ||
+	     vop->version == VOP_VERSION_RK3506 ||
+	     vop->version == VOP_VERSION_RK3576_LITE ||
+	     vop->version == VOP_VERSION_RV1126B) &&
 	    (adjusted_mode->flags & DRM_MODE_FLAG_INTERLACE))
 		dsp_h = dsp_h / 2;
 
@@ -2161,7 +2618,10 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 
 	dsp_stx = dest->x1 + mode->crtc_htotal - mode->crtc_hsync_start;
 	dsp_sty = dest->y1 + mode->crtc_vtotal - mode->crtc_vsync_start;
-	if ((vop->version == VOP_VERSION(2, 2) || vop->version == VOP_VERSION(2, 0xd)) &&
+	if ((vop->version == VOP_VERSION_RK3036 ||
+	     vop->version == VOP_VERSION_RK3506 ||
+	     vop->version == VOP_VERSION_RK3576_LITE ||
+	     vop->version == VOP_VERSION_RV1126B) &&
 	    (adjusted_mode->flags & DRM_MODE_FLAG_INTERLACE))
 		dsp_sty = dest->y1 / 2 + mode->crtc_vtotal - mode->crtc_vsync_start;
 	dsp_st = dsp_sty << 16 | (dsp_stx & 0xffff);
@@ -2208,7 +2668,8 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 
 	global_alpha_en = (vop_plane_state->global_alpha == 0xff) ? 0 : 1;
 	if ((is_alpha_support(fb->format->format) || global_alpha_en) &&
-	    (s->dsp_layer_sel & 0x3) != win->win_id) {
+	    ((vop->version != VOP_VERSION_RV1126B && (s->dsp_layer_sel & 0x3) != win->win_id) ||
+	     (vop->version == VOP_VERSION_RV1126B && (s->dsp_layer_sel & BIT(win->win_id))))) {
 		int src_blend_m0;
 		int pre_multi_alpha = ALPHA_SRC_PRE_MUL;
 
@@ -2254,48 +2715,16 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 	VOP_WIN_SET(vop, win, gate, 1);
 	spin_unlock(&vop->reg_lock);
 
+	vop->enabled_win_mask |= BIT(win->win_id);
+
 	if (rockchip_afbc(plane, fb->modifier))
 		afbc_en = true;
-	rockchip_drm_dbg(vop->dev, VOP_DEBUG_PLANE,
-			 "update win%d-area%d [%dx%d->%dx%d@(%d, %d)] zpos:%d fmt[%p4cc%s] addr[%pad] by %s\n",
-			 win->win_id, win->area_id, actual_w, actual_h,
-			 dsp_w, dsp_h, dest->x1, dest->y1, vop_plane_state->zpos, &fb->format->format,
-			 afbc_en ? "[AFBC]" : "",
-			 &vop_plane_state->yrgb_mst, current->comm);
-	/*
-	 * spi interface(vop_plane_state->yrgb_kvaddr, fb->pixel_format,
-	 * actual_w, actual_h)
-	 */
-	vop->is_iommu_needed = true;
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	kfree(vop_plane_state->planlist);
-	vop_plane_state->planlist = NULL;
-
-	planlist = kmalloc(sizeof(*planlist), GFP_KERNEL);
-	if (planlist) {
-		planlist->dump_info.AFBC_flag = afbc_en;
-		planlist->dump_info.area_id = win->area_id;
-		planlist->dump_info.win_id = win->win_id;
-		planlist->dump_info.yuv_format =
-			is_yuv_support(fb->format->format);
-		planlist->dump_info.num_pages = num_pages;
-		planlist->dump_info.pages = pages;
-		planlist->dump_info.offset = vop_plane_state->offset;
-		planlist->dump_info.pitches = fb->pitches[0];
-		planlist->dump_info.height = actual_h;
-		planlist->dump_info.format = fb->format;
-		list_add_tail(&planlist->entry, &vop->rockchip_crtc.vop_dump_list_head);
-		vop_plane_state->planlist = planlist;
-	} else {
-		DRM_ERROR("can't alloc a node of planlist %p\n", planlist);
-		return;
-	}
-	if (vop->rockchip_crtc.vop_dump_status == DUMP_KEEP ||
-	    vop->rockchip_crtc.vop_dump_times > 0) {
-		rockchip_drm_dump_plane_buffer(&planlist->dump_info, vop->rockchip_crtc.frame_count);
-		vop->rockchip_crtc.vop_dump_times--;
-	}
-#endif
+	rockchip_drm_dbg_thread_info(vop->dev, VOP_DEBUG_PLANE,
+				     "update win%d-area%d [%dx%d->%dx%d@(%d, %d)] zpos:%d fmt[%p4cc%s] addr[%pad]",
+				     win->win_id, win->area_id, actual_w, actual_h,
+				     dsp_w, dsp_h, dest->x1, dest->y1, vop_plane_state->zpos, &fb->format->format,
+				     afbc_en ? "[AFBC]" : "",
+				     &vop_plane_state->yrgb_mst);
 }
 
 static int vop_plane_atomic_async_check(struct drm_plane *plane,
@@ -2319,10 +2748,10 @@ static int vop_plane_atomic_async_check(struct drm_plane *plane,
 	if (!plane->state->fb)
 		return -EINVAL;
 
-	if (state)
-		crtc_state = drm_atomic_get_existing_crtc_state(state,
-								new_plane_state->crtc);
-	else /* Special case for asynchronous cursor updates. */
+	crtc_state = drm_atomic_get_existing_crtc_state(state, new_plane_state->crtc);
+
+	/* Special case for asynchronous cursor updates. */
+	if (!crtc_state)
 		crtc_state = plane->crtc->state;
 
 	return drm_atomic_helper_check_plane_state(plane->state, crtc_state,
@@ -2650,7 +3079,7 @@ static int vop_crtc_enable_vblank(struct drm_crtc *crtc)
 
 	spin_lock_irqsave(&vop->irq_lock, flags);
 
-	if (VOP_MAJOR(vop->version) == 3 && VOP_MINOR(vop->version) >= 7) {
+	if (vop->version == VOP_VERSION_RK3228 || vop->version == VOP_VERSION_RK3328) {
 		VOP_INTR_SET_TYPE(vop, clear, FS_FIELD_INTR, 1);
 		VOP_INTR_SET_TYPE(vop, enable, FS_FIELD_INTR, 1);
 	} else {
@@ -2673,7 +3102,7 @@ static void vop_crtc_disable_vblank(struct drm_crtc *crtc)
 
 	spin_lock_irqsave(&vop->irq_lock, flags);
 
-	if (VOP_MAJOR(vop->version) == 3 && VOP_MINOR(vop->version) >= 7)
+	if (vop->version == VOP_VERSION_RK3228 || vop->version == VOP_VERSION_RK3328)
 		VOP_INTR_SET_TYPE(vop, enable, FS_FIELD_INTR, 0);
 	else
 		VOP_INTR_SET_TYPE(vop, enable, FS_INTR, 0);
@@ -2706,6 +3135,7 @@ static int vop_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 	struct vop *vop = to_vop(crtc);
 	int sys_status = drm_crtc_index(crtc) ?
 				SYS_STATUS_LCDC1 : SYS_STATUS_LCDC0;
+	struct vop_win *win;
 
 	if (on == vop->loader_protect)
 		return 0;
@@ -2727,6 +3157,11 @@ static int vop_crtc_loader_protect(struct drm_crtc *crtc, bool on, void *data)
 
 		rockchip_set_system_status(sys_status);
 		vop_initial(crtc);
+		if (crtc->primary) {
+			win = to_vop_win(crtc->primary);
+			if (VOP_WIN_GET(vop, win, enable))
+				vop->enabled_win_mask |= BIT(win->win_id);
+		}
 		drm_crtc_vblank_on(crtc);
 		vop->loader_protect = true;
 	} else {
@@ -2837,8 +3272,9 @@ static int vop_crtc_debugfs_dump(struct drm_crtc *crtc, struct seq_file *s)
 	DEBUG_PRINT("    Display mode: %dx%d%s%d\n",
 		    mode->hdisplay, mode->vdisplay, interlaced ? "i" : "p",
 		    drm_mode_vrefresh(mode));
-	DEBUG_PRINT("\tclk[%d] real_clk[%d] type[%x] flag[%x]\n",
-		    mode->clock, mode->crtc_clock, mode->type, mode->flags);
+	DEBUG_PRINT("\tdclk[%d kHz] real_dclk[%d kHz] aclk[%ld kHz] type[%x] flag[%x]\n",
+		    mode->clock, mode->crtc_clock, clk_get_rate(vop->aclk) / 1000,
+		    mode->type, mode->flags);
 	DEBUG_PRINT("\tH: %d %d %d %d\n", mode->hdisplay, mode->hsync_start,
 		    mode->hsync_end, mode->htotal);
 	DEBUG_PRINT("\tV: %d %d %d %d\n", mode->vdisplay, mode->vsync_start,
@@ -2879,6 +3315,35 @@ static void vop_crtc_regs_dump(struct drm_crtc *crtc, struct seq_file *s)
 	}
 }
 
+static int vop_crtc_regs_write(struct drm_crtc *crtc, phys_addr_t address, u32 val)
+{
+	struct vop *vop = to_vop(crtc);
+	struct drm_crtc_state *crtc_state = crtc->state;
+	void __iomem *regs;
+	u32 offset = 0;
+
+	if (!crtc_state->active) {
+		DRM_DEV_ERROR(vop->dev, "VOP is disabled");
+		return -EINVAL;
+	}
+
+	if (vop->res && address >= vop->res->start &&
+	    address < vop->res->end) {
+		regs = vop->regs;
+		offset = address - vop->res->start;
+	} else if (vop->lut_res && address >= vop->lut_res->start &&
+		   address < vop->lut_res->end) {
+		regs = vop->lut_regs;
+		offset = address - vop->lut_res->start;
+	} else {
+		DRM_ERROR("unsupported address: %pa\n", &address);
+		return -ENXIO;
+	}
+	writel(val, regs + offset);
+
+	return 0;
+}
+
 static int vop_gamma_show(struct seq_file *s, void *data)
 {
 	struct drm_info_node *node = s->private;
@@ -2904,8 +3369,9 @@ static struct drm_info_list vop_debugfs_files[] = {
 	{ "gamma_lut", vop_gamma_show, 0, NULL },
 };
 
-static int vop_crtc_debugfs_init(struct drm_minor *minor, struct drm_crtc *crtc)
+static int vop_crtc_late_register(struct drm_crtc *crtc)
 {
+	struct drm_minor *minor = crtc->dev->primary;
 	struct vop *vop = to_vop(crtc);
 	int ret, i;
 
@@ -2924,6 +3390,9 @@ static int vop_crtc_debugfs_init(struct drm_minor *minor, struct drm_crtc *crtc)
 	}
 #if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
 	rockchip_drm_add_dump_buffer(crtc, vop->debugfs);
+	rockchip_drm_debugfs_add_regs_write(crtc, vop->debugfs);
+	rockchip_drm_debugfs_add_color_bar(crtc, vop->debugfs);
+	rockchip_drm_debugfs_add_dclk_rate(crtc, vop->debugfs);
 #endif
 	for (i = 0; i < ARRAY_SIZE(vop_debugfs_files); i++)
 		vop->debugfs_files[i].data = vop;
@@ -2936,6 +3405,13 @@ remove:
 	debugfs_remove(vop->debugfs);
 	vop->debugfs = NULL;
 	return ret;
+}
+
+static void vop_crtc_early_unregister(struct drm_crtc *crtc)
+{
+	struct vop *vop = to_vop(crtc);
+
+	debugfs_remove_recursive(vop->debugfs);
 }
 
 static enum drm_mode_status
@@ -2951,15 +3427,16 @@ vop_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 		return MODE_BAD_HVALUE;
 
 	if ((mode->flags & DRM_MODE_FLAG_INTERLACE) &&
-	    VOP_MAJOR(vop->version) == 3 &&
-	    VOP_MINOR(vop->version) <= 2)
+	    (vop->version == VOP_VERSION_RK3288 || vop->version == VOP_VERSION_RK3288W ||
+	     vop->version == VOP_VERSION_RK3368))
 		return MODE_BAD;
 
 	/*
 	 * Dclk need to be double if BT656 interface and vop version >= 2.12.
+	 * That is RV1126/RV1106/RK3576_LITE/RK3506/RV1126B
 	 */
 	if (mode->flags & DRM_MODE_FLAG_DBLCLK ||
-	    (VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) >= 12 &&
+	    (vop->version >= VOP_VERSION_RV1106 && vop->version <= VOP_VERSION_RK3288 &&
 	     s->output_if & VOP_OUTPUT_IF_BT656))
 		request_clock *= 2;
 	clock = clk_round_rate(vop->dclk, request_clock * 1000) / 1000;
@@ -3060,27 +3537,9 @@ static size_t vop_crtc_bandwidth(struct drm_crtc *crtc,
 	u64 line_bw_mbyte = 0;
 	int cnt = 0, plane_num = 0;
 	struct drm_atomic_state *state = crtc_state->state;
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	struct vop_dump_list *pos, *n;
-	struct vop *vop = to_vop(crtc);
-#endif
 
 	if (!htotal || !vdisplay)
 		return 0;
-
-#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
-	if (!vop->rockchip_crtc.vop_dump_list_init_flag) {
-		INIT_LIST_HEAD(&vop->rockchip_crtc.vop_dump_list_head);
-		vop->rockchip_crtc.vop_dump_list_init_flag = true;
-	}
-	list_for_each_entry_safe(pos, n, &vop->rockchip_crtc.vop_dump_list_head, entry) {
-		list_del(&pos->entry);
-	}
-	if (vop->rockchip_crtc.vop_dump_status == DUMP_KEEP ||
-	    vop->rockchip_crtc.vop_dump_times > 0) {
-		vop->rockchip_crtc.frame_count++;
-	}
-#endif
 
 	drm_atomic_crtc_state_for_each_plane(plane, crtc_state)
 		plane_num++;
@@ -3116,7 +3575,7 @@ static size_t vop_crtc_bandwidth(struct drm_crtc *crtc,
 
 	sort(pbandwidth, cnt, sizeof(pbandwidth[0]), vop_bandwidth_cmp, NULL);
 
-	vop_bw_info->line_bw_mbyte = vop_calc_max_bandwidth(pbandwidth, 0, cnt, vdisplay);
+	line_bw_mbyte = vop_calc_max_bandwidth(pbandwidth, 0, cnt, vdisplay);
 	kfree(pbandwidth);
 	/*
 	 * line_bandwidth(MB/s)
@@ -3168,6 +3627,7 @@ static void vop_set_out_mode(struct vop *vop, u32 mode)
 static void vop_mcu_bypass_mode_setup(struct drm_crtc *crtc)
 {
 	struct vop *vop = to_vop(crtc);
+	const struct rockchip_mcu_timing *mcu_timing = &vop->data->mcu_bypass_cfg->timing;
 
 	/*
 	 * If mcu_hold_mode is 1, set 1 to mcu_frame_st will
@@ -3179,11 +3639,27 @@ static void vop_mcu_bypass_mode_setup(struct drm_crtc *crtc)
 	VOP_CTRL_SET(vop, mcu_type, 1);
 
 	VOP_CTRL_SET(vop, mcu_hold_mode, 1);
-	VOP_CTRL_SET(vop, mcu_pix_total, 53);
-	VOP_CTRL_SET(vop, mcu_cs_pst, 6);
-	VOP_CTRL_SET(vop, mcu_cs_pend, 48);
-	VOP_CTRL_SET(vop, mcu_rw_pst, 12);
-	VOP_CTRL_SET(vop, mcu_rw_pend, 30);
+	/*
+	 * Use user-defined mcu bypass timing if mcu-bypass-timing
+	 * node has been found in dts, otherwise setup the default
+	 * timing which can meet the read/write timing requirements
+	 * of most mcu panel.
+	 */
+	if (vop->mcu_bypass_timing.mcu_pix_total) {
+		VOP_CTRL_SET(vop, mcu_pix_total, vop->mcu_bypass_timing.mcu_pix_total);
+		VOP_CTRL_SET(vop, mcu_cs_pst, vop->mcu_bypass_timing.mcu_cs_pst);
+		VOP_CTRL_SET(vop, mcu_cs_pend, vop->mcu_bypass_timing.mcu_cs_pend);
+		VOP_CTRL_SET(vop, mcu_rw_pst, vop->mcu_bypass_timing.mcu_rw_pst);
+		VOP_CTRL_SET(vop, mcu_rw_pend, vop->mcu_bypass_timing.mcu_rw_pend);
+	} else {
+		VOP_CTRL_SET(vop, mcu_pix_total, mcu_timing->mcu_pix_total);
+		VOP_CTRL_SET(vop, mcu_cs_pst, mcu_timing->mcu_cs_pst);
+		VOP_CTRL_SET(vop, mcu_cs_pend, mcu_timing->mcu_cs_pend);
+		VOP_CTRL_SET(vop, mcu_rw_pst, mcu_timing->mcu_rw_pst);
+		VOP_CTRL_SET(vop, mcu_rw_pend, mcu_timing->mcu_rw_pend);
+
+		clk_set_rate(vop->dclk, vop->data->mcu_bypass_cfg->dclk_rate);
+	}
 }
 
 static void vop_mcu_mode_setup(struct drm_crtc *crtc)
@@ -3207,10 +3683,11 @@ static void vop_mcu_mode_setup(struct drm_crtc *crtc)
 	VOP_CTRL_SET(vop, mcu_rw_pend, vop->mcu_timing.mcu_rw_pend);
 }
 
-static void vop_crtc_send_mcu_cmd(struct drm_crtc *crtc,  u32 type, u32 value)
+static void vop_crtc_send_mcu_cmd(struct drm_crtc *crtc, u32 type, u32 value)
 {
 	struct drm_display_mode *adjusted_mode;
 	struct vop *vop = NULL;
+	uint32_t val = 0;
 
 	if (!crtc)
 		return;
@@ -3218,31 +3695,39 @@ static void vop_crtc_send_mcu_cmd(struct drm_crtc *crtc,  u32 type, u32 value)
 	vop = to_vop(crtc);
 	adjusted_mode = &crtc->state->adjusted_mode;
 
-	if (vop->version == VOP_VERSION(2, 0xd)) {
+	if (vop->data->mcu_bypass_cfg) {
 		/*
 		 * 1.set mcu bypass mode timing.
 		 * 2.set dclk rate to 150M.
 		 */
-		if ((type == MCU_SETBYPASS) && value) {
+		if ((type == MCU_SETBYPASS) && value)
 			vop_mcu_bypass_mode_setup(crtc);
-			clk_set_rate(vop->dclk, 150000000);
-		}
 	}
 
 	mutex_lock(&vop->vop_lock);
 	if (vop && vop->is_enabled) {
 		switch (type) {
 		case MCU_WRCMD:
+			VOP_CTRL_SET(vop, mcu_force_rdn, 1);
 			VOP_CTRL_SET(vop, mcu_rs, 0);
 			VOP_CTRL_SET(vop, mcu_rw_bypass_port, value);
 			VOP_CTRL_SET(vop, mcu_rs, 1);
 			break;
 		case MCU_WRDATA:
+			VOP_CTRL_SET(vop, mcu_force_rdn, 1);
 			VOP_CTRL_SET(vop, mcu_rs, 1);
 			VOP_CTRL_SET(vop, mcu_rw_bypass_port, value);
 			break;
+		case MCU_RDDATA:
+			VOP_CTRL_SET(vop, mcu_force_rdn, 0);
+			VOP_CTRL_SET(vop, mcu_rs, 1);
+			val = VOP_CTRL_GET(vop, mcu_rw_bypass_port);
+			DRM_DEBUG_DRIVER("mcu read reg[0x%02x] = 0x%02x", value, val);
+			break;
 		case MCU_SETBYPASS:
 			VOP_CTRL_SET(vop, mcu_bypass, value ? 1 : 0);
+			if (!value)
+				VOP_CTRL_SET(vop, mcu_force_rdn, 1);
 			break;
 		default:
 			break;
@@ -3250,7 +3735,7 @@ static void vop_crtc_send_mcu_cmd(struct drm_crtc *crtc,  u32 type, u32 value)
 	}
 	mutex_unlock(&vop->vop_lock);
 
-	if (vop->version == VOP_VERSION(2, 0xd)) {
+	if (vop->data->mcu_bypass_cfg) {
 		/*
 		 * 1.restore mcu data mode timing.
 		 * 2.restore dclk rate to crtc_clock.
@@ -3296,17 +3781,112 @@ out:
 	return ret;
 }
 
+static void vop_crtc_te_handler(struct drm_crtc *crtc)
+{
+	struct vop *vop;
+
+	if (!crtc)
+		return;
+
+	vop = to_vop(crtc);
+
+	if (vop->mcu_timing.mcu_pix_total) {
+		VOP_CTRL_SET(vop, mcu_frame_st, 1);
+	} else {
+		/*
+		 * For software TE mode, we register a gpio IRQ to respond to
+		 * the TE signal from the panel. If the TE signal is detected
+		 * via gpio, a new frame will be sent to the panel for display
+		 * only by controlling the edpi_wms_fs bit.
+		 *
+		 * As the IC design, the VOP will only refresh one new frame
+		 * of image when the ​​edpi_wms_fs​​ bit, which can take effect
+		 * immediately, is first written with ​​1​ and then cleared to 0​​.
+		 * If only written to ​​1​​, it will result in ​​two frames being
+		 * refreshed​​ instead.
+		 */
+		VOP_CTRL_SET(vop, edpi_wms_fs, 1);
+		VOP_CTRL_SET(vop, edpi_wms_fs, 0);
+	}
+}
+
+#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
+static int vop_crtc_set_color_bar(struct drm_crtc *crtc, enum rockchip_color_bar_mode mode)
+{
+	struct vop *vop = to_vop(crtc);
+	int ret = 0;
+
+	if (!crtc->state->active) {
+		DRM_INFO("VOP disabled\n");
+		return -EINVAL;
+	}
+
+	if (!VOP_CTRL_SUPPORT(vop, color_bar_en)) {
+		DRM_INFO("color bar not support\n");
+		return -EINVAL;
+	}
+
+	switch (mode) {
+	case ROCKCHIP_COLOR_BAR_OFF:
+		VOP_CTRL_SET(vop, color_bar_en, 0);
+		vop_cfg_done(vop);
+		break;
+	case ROCKCHIP_COLOR_BAR_HORIZONTAL:
+		VOP_CTRL_SET(vop, color_bar_mode, 0);
+		VOP_CTRL_SET(vop, color_bar_en, 1);
+		vop_cfg_done(vop);
+		break;
+	case ROCKCHIP_COLOR_BAR_VERTICAL:
+		VOP_CTRL_SET(vop, color_bar_mode, 1);
+		VOP_CTRL_SET(vop, color_bar_en, 1);
+		vop_cfg_done(vop);
+		break;
+	default:
+		DRM_INFO("Unsupported color bar mode\n");
+		ret = -EINVAL;
+		break;
+	}
+
+	return ret;
+}
+
+static unsigned long vop_crtc_get_dclk_rate(struct drm_crtc *crtc)
+{
+	struct vop *vop = to_vop(crtc);
+	unsigned long rate, count;
+
+	if (!VOP_CTRL_SUPPORT(vop, calc_dclk_cnt))
+		return 0;
+
+	VOP_CTRL_SET(vop, calc_clk_en, 1);
+	usleep_range(500, 1000);
+	count = VOP_CTRL_GET(vop, calc_dclk_cnt);
+	rate = clk_get_rate(vop->aclk);
+
+	/* calc_dclk_cnt is the count number when aclk counts to 10000 */
+	rate = rate / 10000 * count;
+
+	VOP_CTRL_SET(vop, calc_clk_en, 0);
+	return rate;
+}
+#endif
+
 static const struct rockchip_crtc_funcs private_crtc_funcs = {
 	.loader_protect = vop_crtc_loader_protect,
 	.cancel_pending_vblank = vop_crtc_cancel_pending_vblank,
-	.debugfs_init = vop_crtc_debugfs_init,
 	.debugfs_dump = vop_crtc_debugfs_dump,
 	.active_regs_dump = vop_crtc_regs_dump,
 	.regs_dump = vop_crtc_regs_dump,
+	.regs_write = vop_crtc_regs_write,
 	.bandwidth = vop_crtc_bandwidth,
 	.crtc_close = vop_crtc_close,
 	.crtc_send_mcu_cmd = vop_crtc_send_mcu_cmd,
 	.wait_vact_end = vop_crtc_wait_vact_end,
+	.te_handler = vop_crtc_te_handler,
+#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
+	.crtc_set_color_bar = vop_crtc_set_color_bar,
+	.crtc_get_dclk_rate = vop_crtc_get_dclk_rate,
+#endif
 };
 
 static bool vop_crtc_mode_fixup(struct drm_crtc *crtc,
@@ -3327,13 +3907,14 @@ static bool vop_crtc_mode_fixup(struct drm_crtc *crtc,
 
 	/*
 	 * Dclk need to be double if BT656 interface and vop version >= 2.12.
+	 * That is RV1126/RV1106/RK3576_LITE/RK3506/RV1126B
 	 */
 	if (mode->flags & DRM_MODE_FLAG_DBLCLK ||
-	    (VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) >= 12 &&
+	    (vop->version >= VOP_VERSION_RV1106 && vop->version <= VOP_VERSION_RK3288 &&
 	     s->output_if & VOP_OUTPUT_IF_BT656))
 		adj_mode->crtc_clock *= 2;
 
-	if (vop->mcu_timing.mcu_pix_total)
+	if (s->output_if & VOP_OUTPUT_IF_RGB)
 		adj_mode->crtc_clock *= rockchip_drm_get_cycles_per_pixel(s->bus_format) *
 					(vop->mcu_timing.mcu_pix_total + 1);
 
@@ -3432,9 +4013,12 @@ static void vop_update_csc(struct drm_crtc *crtc)
 	struct vop *vop = to_vop(crtc);
 	u32 val;
 
+	/*
+	 * When using BT656, set RV1126/RV1106/RK3576_LITE/RK3506/RV1126B to P8888 mode.
+	 */
 	if ((s->output_mode == ROCKCHIP_OUT_MODE_AAAA &&
 	     !(vop->data->feature & VOP_FEATURE_OUTPUT_10BIT)) ||
-	    (VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) >= 12 &&
+	    (vop->version >= VOP_VERSION_RV1106 && vop->version <= VOP_VERSION_RK3288 &&
 	     s->output_if & VOP_OUTPUT_IF_BT656))
 		s->output_mode = ROCKCHIP_OUT_MODE_P888;
 
@@ -3448,8 +4032,7 @@ static void vop_update_csc(struct drm_crtc *crtc)
 	 * For RK3576 vopl, rg_swap and rb_swap need to be enabled in
 	 * YUV444 bus_format.
 	 */
-	if ((VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) == 0xd) &&
-	    s->bus_format == MEDIA_BUS_FMT_YUV8_1X24)
+	if (vop->version == VOP_VERSION_RK3576_LITE && s->bus_format == MEDIA_BUS_FMT_YUV8_1X24)
 		VOP_CTRL_SET(vop, dsp_data_swap, DSP_RG_SWAP | DSP_RB_SWAP);
 
 	VOP_CTRL_SET(vop, out_mode, s->output_mode);
@@ -3465,13 +4048,13 @@ static void vop_update_csc(struct drm_crtc *crtc)
 
 	/*
 	 * Background color is 10bit depth if vop version >= 3.5
+	 * That is RK3399/RK3228/RK3328
 	 */
 	if (!is_yuv_output(s->bus_format))
 		val = 0;
-	else if (vop->version == VOP_VERSION(2, 0xd))
+	else if (vop->version == VOP_VERSION_RK3576_LITE)
 		val = 0;
-	else if (VOP_MAJOR(vop->version) == 3 && VOP_MINOR(vop->version) == 8 &&
-		 s->hdr.pre_overlay)
+	else if (vop->version == VOP_VERSION_RK3328 && s->hdr.pre_overlay)
 		val = 0;
 	else if (VOP_MAJOR(vop->version) == 3 && VOP_MINOR(vop->version) >= 5)
 		val = 0x20010200;
@@ -3544,10 +4127,11 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	bool dclk_inv, yc_swap = false;
 
 	if (old_state && old_state->self_refresh_active) {
-		drm_crtc_vblank_on(crtc);
 		if (vop->aclk_rate_reset)
 			clk_set_rate(vop->aclk, vop->aclk_rate);
 		vop->aclk_rate_reset = false;
+		if (vop->mcu_timing.mcu_pix_total)
+			VOP_CTRL_SET(vop, mcu_hold_mode, 0);
 
 		return;
 	}
@@ -3570,8 +4154,20 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	if (vop->lut_active)
 		vop_crtc_load_lut(crtc);
 
+	if (s->data_map_mode != -1) {
+		if (s->output_if & VOP_OUTPUT_IF_BT1120)
+			VOP_CTRL_SET(vop, bt1120_data_map_mode, s->data_map_mode);
+		else if (s->output_if & VOP_OUTPUT_IF_BT656)
+			VOP_CTRL_SET(vop, bt656_data_map_mode, s->data_map_mode);
+		else if (vop->mcu_timing.mcu_pix_total)
+			VOP_CTRL_SET(vop, mcu_data_map_mode, s->data_map_mode);
+	}
+
 	if (vop->mcu_timing.mcu_pix_total) {
-		if (vop->version == VOP_VERSION(2, 0xd))
+		/*
+		 * For RK3576_LITE/RK3506/RV1126B
+		 */
+		if (vop->version >= VOP_VERSION_RK3576_LITE && vop->version <= VOP_VERSION_RK3288)
 			vop_set_out_mode(vop, s->output_mode);
 		else
 			vop_set_out_mode(vop, ROCKCHIP_OUT_MODE_P888);
@@ -3579,10 +4175,6 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	}
 
 	dclk_inv = (s->bus_flags & DRM_BUS_FLAG_PIXDATA_DRIVE_NEGEDGE) ? 1 : 0;
-	/* For improving signal quality, dclk need to be inverted by default on rv1106. */
-	if ((VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) == 12))
-		dclk_inv = !dclk_inv;
-
 	VOP_CTRL_SET(vop, dclk_pol, dclk_inv);
 	val = (adjusted_mode->flags & DRM_MODE_FLAG_NHSYNC) ?
 		   0 : BIT(HSYNC_POSITIVE);
@@ -3598,6 +4190,15 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	switch (s->output_type) {
 	case DRM_MODE_CONNECTOR_DPI:
+		/*
+		 * In order to ensure that the data is sampled along the rising
+		 * edge without flag DRM_BUS_FLAG_PIXDATA_DRIVE_NEGEDGE, dclk of
+		 * bt1120/bt656/rgb need to be inverted by default on rv1106 and
+		 * rk3506.
+		 */
+		if (vop->version == VOP_VERSION_RV1106 || vop->version == VOP_VERSION_RK3506)
+			dclk_inv = !dclk_inv;
+		fallthrough;
 	case DRM_MODE_CONNECTOR_LVDS:
 		VOP_CTRL_SET(vop, rgb_en, 1);
 		VOP_CTRL_SET(vop, rgb_pin_pol, val);
@@ -3640,7 +4241,7 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 		 * RK3576 DSI CTRL hsync/vsync polarity is positive and can't update,
 		 * so set VOP hsync/vsync polarity as positive by default.
 		 */
-		if (vop->version == VOP_VERSION(2, 0xd))
+		if (vop->version == VOP_VERSION_RK3576_LITE)
 			val = BIT(HSYNC_POSITIVE) | BIT(VSYNC_POSITIVE);
 		VOP_CTRL_SET(vop, mipi_en, 1);
 		VOP_CTRL_SET(vop, mipi_pin_pol, val);
@@ -3656,6 +4257,10 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 		VOP_GRF_SET(vop, vo0_grf, grf_mipi_mode, 0);
 		VOP_GRF_SET(vop, vo0_grf, grf_mipi_pin_pol, val);
 		VOP_GRF_SET(vop, vo0_grf, grf_mipi_1to4_en, 1);
+		if (s->hold_mode) {
+			VOP_CTRL_SET(vop, edpi_te_en, !s->soft_te);
+			VOP_CTRL_SET(vop, edpi_ctrl_mode, 1);
+		}
 		break;
 	case DRM_MODE_CONNECTOR_DisplayPort:
 		VOP_CTRL_SET(vop, dp_dclk_pol, 0);
@@ -3711,8 +4316,7 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 		act_end = vact_end;
 	}
 
-	if (VOP_MAJOR(vop->version) == 3 &&
-	    (VOP_MINOR(vop->version) == 2 || VOP_MINOR(vop->version) == 8))
+	if (vop->version == VOP_VERSION_RK3368 || vop->version == VOP_VERSION_RK3328)
 		for_ddr_freq = 1000;
 	VOP_INTR_SET(vop, line_flag_num[0], act_end);
 	VOP_INTR_SET(vop, line_flag_num[1],
@@ -3868,6 +4472,13 @@ static int vop_afbdc_atomic_check(struct drm_crtc *crtc,
 		if (fb->modifier & AFBC_FORMAT_MOD_YTR)
 			s->afbdc_win_format |= AFBC_Y2R_COLOR_TRANSFORM;
 		s->afbdc_win_width = fb->width - 1;
+		/* RK3399 AFBC can't supported vir width */
+		if (vop->version == VOP_VERSION_RK3399_BIG &&
+		    fb->width != drm_rect_width(src) >> 16) {
+			DRM_ERROR("Win%d afbc unsupported vir width: fb->width: %d, act_w: %d\n",
+				  win->win_id, fb->width, drm_rect_width(src) >> 16);
+			return -EINVAL;
+		}
 		s->afbdc_win_height = (drm_rect_height(src) >> 16) - 1;
 		s->afbdc_win_id = win->win_id;
 		s->afbdc_win_ptr = plane_state->yrgb_mst;
@@ -3923,9 +4534,10 @@ static int vop_crtc_atomic_check(struct drm_crtc *crtc,
 	struct drm_plane *plane;
 	struct drm_plane_state *pstate;
 	struct vop_plane_state *plane_state;
-	struct vop_zpos *pzpos;
+	struct vop_zpos *pzpos, *zpos;
+	const struct vop_win_data *win_data;
 	int dsp_layer_sel = 0;
-	int i, j, cnt = 0, ret = 0;
+	int i, j, cnt = 0, ret = 0, shift;
 
 	ret = vop_afbdc_atomic_check(crtc, crtc_state);
 	if (ret)
@@ -3984,15 +4596,40 @@ static int vop_crtc_atomic_check(struct drm_crtc *crtc,
 	sort(pzpos, cnt, sizeof(pzpos[0]), vop_zpos_cmp, NULL);
 
 	for (i = 0, cnt = 0; i < vop_data->win_size; i++) {
-		const struct vop_win_data *win_data = &vop_data->win[i];
-		int shift = i * 2;
+		win_data = &vop_data->win[i];
+		shift = i * 2;
+		zpos = &pzpos[cnt];
 
-		if (win_data->phy) {
-			struct vop_zpos *zpos = &pzpos[cnt++];
-
-			dsp_layer_sel |= zpos->win_id << shift;
+		/*
+		 * 1. For RV1126B:
+		 * dsp_layer2_sel, that is top layer:
+		 * - 2'b00 WIN0 is top layer
+		 * - 2'b01 WIN2 is top layer
+		 * dsp_layer1_sel, that is bottom layer:
+		 * - 2'b00 WIN0 is bottom layer
+		 * - 2'b01 WIN2 is bottom layer
+		 *
+		 * For {dsp_layer2_sel, dsp_layer1_sel}:
+		 * - 4'b0001 : WIN0 on the top, WIN2 on the bottom
+		 * - 4'b0100 : WIN2 on the top, WIN0 on the bottom
+		 *
+		 * 2. For other version:
+		 * - 2'b00 select WIN0
+		 * - 2'b10 select WIN2
+		 */
+		if (vop->version == VOP_VERSION_RV1126B) {
+			if (win_data->phy) {
+				/* only set top layer */
+				if (cnt++)
+					dsp_layer_sel |= BIT(zpos->win_id);
+			}
 		} else {
-			dsp_layer_sel |= i << shift;
+			if (win_data->phy) {
+				cnt++;
+				dsp_layer_sel |= zpos->win_id << shift;
+			} else {
+				dsp_layer_sel |= i << shift;
+			}
 		}
 	}
 
@@ -4162,7 +4799,7 @@ static void vop_tv_config_update(struct drm_crtc *crtc,
 
 	if (vop_data->feature & VOP_FEATURE_OUTPUT_10BIT)
 		brightness = interpolate(0, -128, 100, 127, s->tv_state->brightness);
-	else if (VOP_MAJOR(vop->version) == 2 && VOP_MINOR(vop->version) == 6) /* px30 vopb */
+	else if (vop->version == VOP_VERSION_PX30_BIG || vop->version >= VOP_VERSION_RK3506)
 		brightness = interpolate(0, -64, 100, 63, s->tv_state->brightness);
 	else
 		brightness = interpolate(0, -32, 100, 31, s->tv_state->brightness);
@@ -4206,7 +4843,7 @@ static void vop_tv_config_update(struct drm_crtc *crtc,
 	VOP_CTRL_SET(vop, bcsh_sin_hue, sin_hue);
 	VOP_CTRL_SET(vop, bcsh_cos_hue, cos_hue);
 	VOP_CTRL_SET(vop, bcsh_out_mode, BCSH_OUT_MODE_NORMAL_VIDEO);
-	if (VOP_MAJOR(vop->version) == 3 && VOP_MINOR(vop->version) == 0)
+	if (vop->version == VOP_VERSION_RK3288)
 		VOP_CTRL_SET(vop, auto_gate_en, 0);
 	VOP_CTRL_SET(vop, bcsh_en, s->bcsh_en);
 }
@@ -4253,7 +4890,7 @@ static void vop_cfg_update(struct drm_crtc *crtc,
 
 static bool vop_fs_irq_is_pending(struct vop *vop)
 {
-	if (VOP_MAJOR(vop->version) == 3 && VOP_MINOR(vop->version) >= 7)
+	if (vop->version == VOP_VERSION_RK3228 || vop->version == VOP_VERSION_RK3328)
 		return VOP_INTR_GET_TYPE(vop, status, FS_FIELD_INTR);
 	else
 		return VOP_INTR_GET_TYPE(vop, status, FS_INTR);
@@ -4294,9 +4931,17 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct rockchip_crtc_state *s =
 		to_rockchip_crtc_state(crtc->state);
 
+#if defined(CONFIG_ROCKCHIP_DRM_DEBUG)
+	if (vop->rockchip_crtc.vop_dump_status == DUMP_KEEP ||
+	    vop->rockchip_crtc.vop_dump_times > 0) {
+		rockchip_drm_crtc_dump_plane_buffer(crtc);
+		vop->rockchip_crtc.vop_dump_times--;
+	}
+#endif
+
 	vop_cfg_update(crtc, old_crtc_state);
 
-	if (!vop->is_iommu_enabled && vop->is_iommu_needed) {
+	if (!vop->is_iommu_enabled) {
 		int ret;
 
 		if (s->mode_update)
@@ -4325,8 +4970,9 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	spin_lock_irqsave(&vop->irq_lock, flags);
 	vop->pre_overlay = s->hdr.pre_overlay;
+	vop_wb_commit(crtc);
 	vop_cfg_done(vop);
-	rockchip_drm_dbg(vop->dev, VOP_DEBUG_CFG_DONE, "cfg_done\n\n");
+	rockchip_drm_dbg(vop->dev, VOP_DEBUG_CFG_DONE, "cfg_done\n");
 	/*
 	 * rk322x and rk332x odd-even field will mistake when in interlace mode.
 	 * we must switch to frame effect before switch screen and switch to
@@ -4339,7 +4985,7 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
 	} else {
 		VOP_CTRL_SET(vop, reg_done_frm, 0);
 	}
-	if (vop->mcu_timing.mcu_pix_total)
+	if (vop->mcu_timing.mcu_pix_total && !s->soft_te)
 		VOP_CTRL_SET(vop, mcu_hold_mode, 0);
 
 	spin_unlock_irqrestore(&vop->irq_lock, flags);
@@ -4376,8 +5022,8 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
 }
 
 static const struct drm_crtc_helper_funcs vop_crtc_helper_funcs = {
-	.mode_fixup = vop_crtc_mode_fixup,
 	.mode_valid = vop_crtc_mode_valid,
+	.mode_fixup = vop_crtc_mode_fixup,
 	.atomic_check = vop_crtc_atomic_check,
 	.atomic_flush = vop_crtc_atomic_flush,
 	.atomic_enable = vop_crtc_atomic_enable,
@@ -4610,6 +5256,8 @@ static const struct drm_crtc_funcs vop_crtc_funcs = {
 	.disable_vblank = vop_crtc_disable_vblank,
 	.set_crc_source = vop_crtc_set_crc_source,
 	.verify_crc_source = vop_crtc_verify_crc_source,
+	.late_register = vop_crtc_late_register,
+	.early_unregister = vop_crtc_early_unregister,
 };
 
 static void vop_fb_unref_worker(struct drm_flip_work *work, void *val)
@@ -4639,11 +5287,30 @@ static void vop_handle_vblank(struct vop *vop)
 		drm_flip_work_commit(&vop->fb_unref_work, system_unbound_wq);
 }
 
+static void vop_wb_complete(struct vop *vop)
+{
+	struct vop_wb *wb = &vop->wb;
+	bool wb_oneframe_mode;
+	bool wb_en;
+
+	wb_en = VOP_CTRL_GET2(vop, wb, enable);
+	wb_oneframe_mode = VOP_CTRL_GET2(vop, wb, one_frame_mode);
+	/*
+	 * The write back should work in one shot mode,
+	 * stop when write back complete in next vsync.
+	 */
+	if (wb_en && !wb_oneframe_mode)
+		vop_wb_disable(vop);
+
+	drm_writeback_signal_completion(&vop->wb.conn, 0);
+}
+
 static irqreturn_t vop_isr(int irq, void *data)
 {
 	struct vop *vop = data;
 	struct drm_crtc *crtc = &vop->rockchip_crtc.crtc;
 	uint32_t active_irqs;
+	uint32_t wb_irqs;
 	unsigned long flags;
 	int ret = IRQ_NONE;
 
@@ -4669,11 +5336,12 @@ static irqreturn_t vop_isr(int irq, void *data)
 	/* Clear all active interrupt sources */
 	if (active_irqs)
 		VOP_INTR_SET_TYPE(vop, clear, active_irqs, 1);
+	wb_irqs = vop_read_and_clear_wb_irqs(vop);
 
 	spin_unlock_irqrestore(&vop->irq_lock, flags);
 
 	/* This is expected for vop iommu irqs, since the irq is shared */
-	if (!active_irqs)
+	if (!active_irqs && !wb_irqs)
 		goto out_disable;
 
 	if (active_irqs & DSP_HOLD_VALID_INTR) {
@@ -4693,7 +5361,7 @@ static irqreturn_t vop_isr(int irq, void *data)
 		 * frame effective, but actually it's effective immediately, so
 		 * we config this register at frame start.
 		 */
-		rockchip_drm_dbg(vop->dev, VOP_DEBUG_VSYNC, "vsync\n");
+		rockchip_drm_dbg(vop->dev, VOP_DEBUG_VSYNC, "vsync");
 		spin_lock_irqsave(&vop->irq_lock, flags);
 		VOP_CTRL_SET(vop, level2_overlay_en, vop->pre_overlay);
 		VOP_CTRL_SET(vop, alpha_hard_calc, vop->pre_overlay);
@@ -4724,6 +5392,18 @@ static irqreturn_t vop_isr(int irq, void *data)
 	/* Unhandled irqs are spurious. */
 	if (active_irqs)
 		DRM_ERROR("Unknown VOP IRQs: %#02x\n", active_irqs);
+
+	if (wb_irqs) {
+		active_irqs = wb_irqs;
+		ERROR_HANDLER(VOPL_WB_UV_FIFO_FULL);
+		ERROR_HANDLER(VOPL_WB_YRGB_FIFO_FULL);
+		if (active_irqs & VOPL_WB_COMPLETE_INTR) {
+			active_irqs &= ~VOPL_WB_COMPLETE_INTR;
+			vop_wb_complete(vop);
+		}
+		if (active_irqs)
+			DRM_ERROR("Unknown writeback IRQs: %02x\n", active_irqs);
+	}
 
 out_disable:
 	vop_core_clks_disable(vop);
@@ -4928,15 +5608,15 @@ static int vop_crtc_create_feature_property(struct vop *vop, struct drm_crtc *cr
 	static const struct drm_prop_enum_list props[] = {
 		{ ROCKCHIP_DRM_CRTC_FEATURE_ALPHA_SCALE, "ALPHA_SCALE" },
 		{ ROCKCHIP_DRM_CRTC_FEATURE_HDR10, "HDR10" },
-		{ ROCKCHIP_DRM_CRTC_FEATURE_NEXT_HDR, "NEXT_HDR" },
+		{ ROCKCHIP_DRM_CRTC_FEATURE_DOVI, "DOVI" },
 	};
 
 	if (vop_data->feature & VOP_FEATURE_ALPHA_SCALE)
 		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_ALPHA_SCALE);
 	if (vop_data->feature & VOP_FEATURE_HDR10)
 		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_HDR10);
-	if (vop_data->feature & VOP_FEATURE_NEXT_HDR)
-		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_NEXT_HDR);
+	if (vop_data->feature & VOP_FEATURE_DOVI)
+		feature |= BIT(ROCKCHIP_DRM_CRTC_FEATURE_DOVI);
 
 	prop = drm_property_create_bitmask(vop->drm_dev,
 					   DRM_MODE_PROP_IMMUTABLE, "FEATURE",
@@ -5046,11 +5726,6 @@ static int vop_create_crtc(struct vop *vop)
 	VOP_ATTACH_MODE_CONFIG_PROP(tv_bottom_margin_property, 100);
 #undef VOP_ATTACH_MODE_CONFIG_PROP
 	vop_crtc_create_feature_property(vop, crtc);
-	ret = drm_self_refresh_helper_init(crtc);
-	if (ret)
-		DRM_DEV_DEBUG_KMS(vop->dev,
-				  "Failed to init %s with SR helpers %d, ignoring\n",
-				  crtc->name, ret);
 
 	if (vop->lut_regs) {
 		u16 *r_base, *g_base, *b_base;
@@ -5058,8 +5733,10 @@ static int vop_create_crtc(struct vop *vop)
 
 		vop->lut = devm_kmalloc_array(dev, lut_len, sizeof(*vop->lut),
 					      GFP_KERNEL);
-		if (!vop->lut)
+		if (!vop->lut) {
+			ret = -ENOMEM;
 			goto err_unregister_crtc_funcs;
+		}
 
 		if (vop_of_init_display_lut(vop)) {
 			for (i = 0; i < lut_len; i++) {
@@ -5101,8 +5778,6 @@ static void vop_destroy_crtc(struct vop *vop)
 	struct drm_crtc *crtc = &vop->rockchip_crtc.crtc;
 	struct drm_device *drm_dev = vop->drm_dev;
 	struct drm_plane *plane, *tmp;
-
-	drm_self_refresh_helper_cleanup(crtc);
 
 	of_node_put(crtc->port);
 
@@ -5311,6 +5986,7 @@ static int vop_bind(struct device *dev, struct device *master, void *data)
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gamma_lut");
 	if (res) {
+		vop->lut_res = res;
 		vop->lut_len = resource_size(res) / sizeof(*vop->lut);
 		if (vop->lut_len != 256 && vop->lut_len != 1024) {
 			dev_err(vop->dev, "unsupported lut sizes %d\n",
@@ -5360,14 +6036,11 @@ static int vop_bind(struct device *dev, struct device *master, void *data)
 	spin_lock_init(&vop->irq_lock);
 	mutex_init(&vop->vop_lock);
 
-	ret = devm_request_irq(dev, vop->irq, vop_isr,
-			       IRQF_SHARED, dev_name(dev), vop);
-	if (ret)
-		return ret;
 	ret = vop_create_crtc(vop);
 	if (ret)
 		return ret;
 
+	vop_wb_connector_init(vop);
 	pm_runtime_enable(&pdev->dev);
 
 	if (of_count_phandle_with_args(dev->of_node, "power-domains", "#power-domain-cells") > 1) {
@@ -5400,13 +6073,48 @@ static int vop_bind(struct device *dev, struct device *master, void *data)
 			vop->mcu_timing.mcu_hold_mode = val;
 	}
 
+	mcu = of_get_child_by_name(dev->of_node, "mcu-bypass-timing");
+	if (!mcu) {
+		dev_dbg(dev, "no mcu-bypass-timing node found in %s\n",
+			dev->of_node->full_name);
+	} else {
+		u32 val;
+
+		if (!of_property_read_u32(mcu, "mcu-pix-total", &val))
+			vop->mcu_bypass_timing.mcu_pix_total = val;
+		if (!of_property_read_u32(mcu, "mcu-cs-pst", &val))
+			vop->mcu_bypass_timing.mcu_cs_pst = val;
+		if (!of_property_read_u32(mcu, "mcu-cs-pend", &val))
+			vop->mcu_bypass_timing.mcu_cs_pend = val;
+		if (!of_property_read_u32(mcu, "mcu-rw-pst", &val))
+			vop->mcu_bypass_timing.mcu_rw_pst = val;
+		if (!of_property_read_u32(mcu, "mcu-rw-pend", &val))
+			vop->mcu_bypass_timing.mcu_rw_pend = val;
+		if (!of_property_read_u32(mcu, "mcu-hold-mode", &val))
+			vop->mcu_bypass_timing.mcu_hold_mode = val;
+	}
+
 	dual_channel_swap = of_property_read_bool(dev->of_node,
 						  "rockchip,dual-channel-swap");
 	vop->dual_channel_swap = dual_channel_swap;
 
 	rockchip_drm_dma_init_device(drm_dev, dev);
 
+	ret = devm_request_irq(dev, vop->irq, vop_isr,
+			       IRQF_SHARED, dev_name(dev), vop);
+	if (ret)
+		goto err_pm_detach;
+
 	return 0;
+
+err_pm_detach:
+	if (vop->genpd_dev1)
+		dev_pm_domain_detach(vop->genpd_dev1, true);
+	if (vop->genpd_dev0)
+		dev_pm_domain_detach(vop->genpd_dev0, true);
+	pm_runtime_disable(dev);
+	vop_destroy_crtc(vop);
+	return ret;
 }
 
 static void vop_unbind(struct device *dev, struct device *master, void *data)
@@ -5421,6 +6129,8 @@ static void vop_unbind(struct device *dev, struct device *master, void *data)
 
 	pm_runtime_disable(dev);
 	vop_destroy_crtc(vop);
+
+	vop_wb_connector_destory(vop);
 }
 
 const struct component_ops vop_component_ops = {

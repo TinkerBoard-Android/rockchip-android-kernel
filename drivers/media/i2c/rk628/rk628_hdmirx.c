@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (C) 2020 Rockchip Electronics Co. Ltd.
+ * Copyright (C) 2020 Rockchip Electronics Co., Ltd.
  *
  * Author: Shunqing Chen <csq@rock-chips.com>
  */
@@ -18,7 +18,7 @@
 #include "rk628_cru.h"
 #include "rk628_hdmirx.h"
 
-#define INIT_FIFO_STATE			64
+#define INIT_FIFO_STATE			128
 
 #define DEFAULT_AUDIO_CLK 5644800
 
@@ -106,6 +106,25 @@ static int supported_fs[] = {
 	768000,
 	-1
 };
+
+static int rk628_hdmirx_write_nolock(struct rk628 *rk628, u32 reg, u32 val)
+{
+	int region = (reg >> 16) & 0xff;
+	int ret = 0;
+
+	if (region >= RK628_DEV_MAX) {
+		dev_err(rk628->dev,
+			"%s: i2c err: invalid arguments, out of register range\n", __func__);
+		return -EINVAL;
+	}
+
+	ret = regmap_write(rk628->regmap[region], reg, val);
+	if (ret < 0)
+		dev_err(rk628->dev,
+			"%s: i2c err reg=0x%x, val=0x%x, ret=%d\n", __func__, reg, val, ret);
+
+	return ret;
+}
 
 static int hdcp_load_keys_cb(struct rk628 *rk628, struct rk628_hdcp *hdcp)
 {
@@ -395,8 +414,8 @@ static void rk628_hdmirx_audio_clk_ppm_inc(struct rk628_audioinfo *aif, int ppm)
 	delta = div_u64(((uint64_t)rate * ppm + 500000), 1000000);
 	delta *= inc;
 	rate += delta;
-	dev_dbg(aif->dev, "%s: %u to %u(delta:%d)\n",
-		__func__, aif->audio_state.hdmirx_aud_clkrate, rate, delta);
+	dev_dbg(aif->dev, "%s: %u to %u(delta:%d ppm:%d)\n",
+		__func__, aif->audio_state.hdmirx_aud_clkrate, rate, delta, ppm);
 	rk628_clk_set_rate(aif->rk628, CGU_CLK_HDMIRX_AUD, rate);
 	aif->audio_state.hdmirx_aud_clkrate = rate;
 }
@@ -449,19 +468,27 @@ static int rk628_hdmirx_audio_clk_adjust(struct rk628_audioinfo *aif,
 {
 	int shedule_time = 500;
 	int ppm = 10;
+	uint32_t offset_abs;
 
-	if (total_offset > 16 && single_offset > 0)
+	offset_abs = abs(total_offset);
+	if (offset_abs > 200) {
+		ppm += 200;
+		shedule_time -= 100;
+	}
+	if (offset_abs > 100) {
+		ppm += 200;
+		shedule_time -= 100;
+	}
+	if (offset_abs > 32) {
+		ppm += 20;
+		shedule_time -= 100;
+	}
+	if (offset_abs > 16)
+		ppm += 20;
+	if (total_offset > 16 && single_offset > 0) {
 		rk628_hdmirx_audio_clk_ppm_inc(aif, ppm);
-	else if (total_offset < -16 && single_offset < 0)
+	} else if (total_offset < -16 && single_offset < 0) {
 		rk628_hdmirx_audio_clk_ppm_inc(aif, -ppm);
-	if (total_offset >= 20) {
-		shedule_time = 200;
-	} else if (total_offset >= 50) {
-		shedule_time = 100;
-		dev_dbg(aif->dev, "%s: decrease shedule time to %d\n", __func__, shedule_time);
-	} else if (ppm >= 80) {
-		shedule_time = 50;
-		dev_dbg(aif->dev, "%s: decrease shedule time to %d\n", __func__, shedule_time);
 	}
 	if (!aif->audio_present)
 		shedule_time = 50;
@@ -1071,6 +1098,10 @@ static __maybe_unused u32 hdmirxphy_read(struct rk628 *rk628, u32 offset)
 
 static void rk628_hdmirxphy_enable(struct rk628 *rk628, bool is_hdmi2, bool scramble_en)
 {
+	hdmirxphy_write(rk628, 0x3e, 0x0);
+	hdmirxphy_write(rk628, 0x5e, 0x0);
+	hdmirxphy_write(rk628, 0x7e, 0x0);
+
 	hdmirxphy_write(rk628, 0x02, 0x1860);
 	hdmirxphy_write(rk628, 0x03, 0x0060);
 	if (!is_hdmi2 && scramble_en)
@@ -1085,10 +1116,14 @@ static void rk628_hdmirxphy_enable(struct rk628 *rk628, bool is_hdmi2, bool scra
 	hdmirxphy_write(rk628, 0x2d, 0x008c);
 	hdmirxphy_write(rk628, 0x2e, 0x0001);
 
-	if (is_hdmi2)
+	if (is_hdmi2) {
 		hdmirxphy_write(rk628, 0x0e, 0x0108);
-	else
+		hdmirxphy_write(rk628, 0x3e, 0x610);
+		hdmirxphy_write(rk628, 0x5e, 0x610);
+		hdmirxphy_write(rk628, 0x7e, 0x610);
+	} else {
 		hdmirxphy_write(rk628, 0x0e, 0x0008);
+	}
 
 }
 
@@ -1127,7 +1162,6 @@ static int rk628_hdmirx_cec_enable(struct cec_adapter *adap, bool enable)
 	} else {
 		unsigned int irqs;
 
-		rk628_hdmirx_cec_log_addr(cec->adap, CEC_LOG_ADDR_INVALID);
 		rk628_i2c_update_bits(rk628, HDMI_RX_DMI_DISABLE_IF, CEC_ENABLE_MASK,
 				      CEC_ENABLE_MASK);
 
@@ -1277,7 +1311,6 @@ struct rk628_hdmirx_cec *rk628_hdmirx_cec_register(struct rk628 *rk628)
 	rk628_i2c_update_bits(rk628, HDMI_RX_DMI_DISABLE_IF, CEC_ENABLE_MASK, CEC_ENABLE_MASK);
 
 	rk628_i2c_write(rk628, HDMI_RX_CEC_TX_CNT, 0);
-	rk628_i2c_write(rk628, HDMI_RX_CEC_RX_CNT, 0);
 	/* clk_hdmirx_cec = 32.768k */
 	rk628_clk_set_rate(rk628, CGU_CLK_HDMIRX_CEC, 32768);
 
@@ -1340,6 +1373,7 @@ void rk628_hdmirx_cec_unregister(struct rk628_hdmirx_cec *cec)
 	if (!cec)
 		return;
 
+	cancel_delayed_work_sync(&cec->delayed_work_cec);
 	cec_notifier_cec_adap_unregister(cec->notify, cec->adap);
 	cec_unregister_adapter(cec->adap);
 }
@@ -1538,6 +1572,76 @@ u32 rk628_hdmirx_get_tmdsclk_cnt(struct rk628 *rk628)
 }
 EXPORT_SYMBOL(rk628_hdmirx_get_tmdsclk_cnt);
 
+int rk628_hdmirx_get_hdr_matedata(struct rk628 *rk628,
+				  struct hdr_metadata_infoframe *hdmi_metadata)
+{
+	u32 val;
+	int i;
+
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_DRM_HB, &val);
+	if (!val)
+		return -EINVAL;
+
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_DRM_PAYLOAD0, &val);
+	hdmi_metadata->eotf = (val >> 8) & 0xff;
+	hdmi_metadata->metadata_type = (val >> 16) & 0xff;
+	for (i = 0; i < 3; i++) {
+		rk628_i2c_read(rk628, HDMI_RX_PDEC_DRM_PAYLOAD1 + i * 4, &val);
+		hdmi_metadata->display_primaries[i].x = val & 0xffff;
+		hdmi_metadata->display_primaries[i].y = (val >> 16) & 0xffff;
+	}
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_DRM_PAYLOAD4, &val);
+	hdmi_metadata->white_point.x = val & 0xffff;
+	hdmi_metadata->white_point.y = (val >> 16) & 0xffff;
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_DRM_PAYLOAD5, &val);
+	hdmi_metadata->max_display_mastering_luminance = val & 0xffff;
+	hdmi_metadata->min_display_mastering_luminance = (val >> 16) & 0xffff;
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_DRM_PAYLOAD6, &val);
+	hdmi_metadata->max_cll = val & 0xffff;
+	hdmi_metadata->max_fall = (val >> 16) & 0xffff;
+
+	return 0;
+}
+EXPORT_SYMBOL(rk628_hdmirx_get_hdr_matedata);
+
+struct rk628_timings {
+	int vic;
+	int hactive;
+	int hfp;
+	int hsync;
+	int hbp;
+	int htotal;
+	int vactive;
+	int vfp;
+	int vsync;
+	int vbp;
+	int vtotal;
+	int clock;
+};
+
+static const struct rk628_timings pre_timing[] = {
+	{ 2, 720, 16, 62, 60, 858, 480, 9, 6, 30, 525, 27000000 },
+	{ 3, 720, 16, 62, 60, 858, 480, 9, 6, 30, 525, 27000000 },
+	{ 4, 1280, 110, 40, 220, 1650, 720, 5, 5, 20, 750, 74250000},
+	{ 16, 1920, 88, 44, 148, 2200, 1080, 4, 5, 36, 1125, 148500000 },
+	{ 19, 1280, 440, 40, 220, 1980, 720, 5, 5, 20, 750, 74250000},
+	{ 31, 1920, 528, 44, 148, 2640, 1080, 4, 5, 36, 1125, 148500000},
+	{ 32, 1920, 638, 44, 148, 2750, 1080, 4, 5, 36, 1125, 74250000},
+	{ 33, 1920, 528, 44, 148, 2640, 1080, 4, 5, 36, 1125, 74250000},
+	{ 34, 1920, 88, 44, 148, 2200, 1080, 4, 5, 36, 1125, 74250000},
+	{ 62, 1280, 1760, 40, 220, 3300, 720, 5, 5, 20, 750, 74250000},
+	{ 93, 3840, 1276, 88, 296, 5500, 2160, 8, 10, 72, 2250, 297000000 },
+	{ 94, 3840, 1056, 88, 296, 5280, 2160, 8, 10, 72, 2250, 297000000 },
+	{ 95, 3840, 176, 88, 296, 4400, 2160, 8, 10, 72, 2250, 297000000 },
+	{ 96, 3840, 1056, 88, 296, 5280, 2160, 8, 10, 72, 2250, 594000000 },
+	{ 97, 3840, 176, 88, 296, 4400, 2160, 8, 10, 72, 2250, 594000000 },
+	{ 103, 3840, 1276, 88, 296, 5500, 2160, 8, 10, 72, 2250, 297000000 },
+	{ 104, 3840, 1056, 88, 296, 5280, 2160, 8, 10, 72, 2250, 297000000 },
+	{ 105, 3840, 176, 88, 296, 4400, 2160, 8, 10, 72, 2250, 297000000 },
+	{ 106, 3840, 1056, 88, 296, 5280, 2160, 8, 10, 72, 2250, 594000000 },
+	{ 107, 3840, 176, 88, 296, 4400, 2160, 8, 10, 72, 2250, 594000000 },
+};
+
 static int rk628_hdmirx_read_timing(struct rk628 *rk628,
 				    struct v4l2_dv_timings *timings)
 {
@@ -1549,6 +1653,8 @@ static int rk628_hdmirx_read_timing(struct rk628 *rk628,
 	u32 tmds_clk, tmdsclk_cnt;
 	u64 tmp_data;
 	u8 video_fmt, vic, color_range, color_space;
+	u32 format;
+	int i, match = 0;
 
 	memset(timings, 0, sizeof(struct v4l2_dv_timings));
 	timings->type = V4L2_DV_BT_656_1120;
@@ -1559,74 +1665,116 @@ static int rk628_hdmirx_read_timing(struct rk628 *rk628,
 	bt->interlaced = val & ILACE_STS ?
 		V4L2_DV_INTERLACED : V4L2_DV_PROGRESSIVE;
 
-	rk628_i2c_read(rk628, HDMI_RX_MD_HACT_PX, &val);
-	hact = val & 0xffff;
-	rk628_i2c_read(rk628, HDMI_RX_MD_VAL, &val);
-	vact = val & 0xffff;
-	rk628_i2c_read(rk628, HDMI_RX_MD_HT1, &val);
-	htotal = (val >> 16) & 0xffff;
-	rk628_i2c_read(rk628, HDMI_RX_MD_VTL, &val);
-	vtotal = val & 0xffff;
-	rk628_i2c_read(rk628, HDMI_RX_MD_HT1, &val);
-	hofs_pix = val & 0xffff;
-	rk628_i2c_read(rk628, HDMI_RX_MD_VOL, &val);
-	vbp = (val & 0xffff) + 1;
 
-	tmdsclk_cnt = rk628_hdmirx_get_tmdsclk_cnt(rk628);
-	tmp_data = tmdsclk_cnt;
-	tmp_data = ((tmp_data * HDMIRX_MODETCLK_HZ) + HDMIRX_MODETCLK_CNT_NUM / 2);
-	do_div(tmp_data, HDMIRX_MODETCLK_CNT_NUM);
-	tmds_clk = tmp_data;
-	if (!htotal || !vtotal || bt->interlaced || vtotal > 3000) {
-		dev_err(rk628->dev, "timing err, %s htotal:%d, vtotal:%d\n",
-			bt->interlaced ? "interlaced is not supported," : "",
-			htotal, vtotal);
-		goto TIMING_ERR;
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_AVI_PB, &val);
+	vic = (val & VID_IDENT_CODE_MASK) >> 24;
+	rk628->vic = vic;
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_GCP_AVMUTE, &format);
+	format = (format & PKTDEC_GCP_CD_MASK) >> 4;
+	video_fmt = rk628_hdmirx_get_format(rk628);
+	rk628->color_format = video_fmt;
+	color_range = rk628_hdmirx_get_range(rk628);
+	rk628->color_range = color_range;
+	color_space = rk628_hdmirx_get_color_space(rk628);
+	rk628->color_space = color_space;
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_STS, &val);
+	rk628->dvi_mode = val & DVI_DET;
+
+	for (i = 0; vic && i < ARRAY_SIZE(pre_timing); i++) {
+		if (vic == pre_timing[i].vic) {
+			hact = pre_timing[i].hactive;
+			hfp = pre_timing[i].hfp;
+			hs = pre_timing[i].hsync;
+			hbp = pre_timing[i].hbp;
+			htotal = pre_timing[i].htotal;
+			vact = pre_timing[i].vactive;
+			vfp = pre_timing[i].vfp;
+			vs = pre_timing[i].vsync;
+			vbp = pre_timing[i].vbp;
+			vtotal = pre_timing[i].vtotal;
+			tmds_clk = pre_timing[i].clock;
+			match = 1;
+			break;
+		}
 	}
+
+	if (!match) {
+		rk628_i2c_read(rk628, HDMI_RX_MD_HACT_PX, &val);
+		hact = val & 0xffff;
+		rk628_i2c_read(rk628, HDMI_RX_MD_VAL, &val);
+		vact = val & 0xffff;
+		rk628_i2c_read(rk628, HDMI_RX_MD_HT1, &val);
+		htotal = (val >> 16) & 0xffff;
+		rk628_i2c_read(rk628, HDMI_RX_MD_VTL, &val);
+		vtotal = val & 0xffff;
+		rk628_i2c_read(rk628, HDMI_RX_MD_HT1, &val);
+		hofs_pix = val & 0xffff;
+		rk628_i2c_read(rk628, HDMI_RX_MD_VOL, &val);
+		vbp = (val & 0xffff) + 1;
+
+		tmdsclk_cnt = rk628_hdmirx_get_tmdsclk_cnt(rk628);
+		tmp_data = tmdsclk_cnt;
+		tmp_data = ((tmp_data * HDMIRX_MODETCLK_HZ) + HDMIRX_MODETCLK_CNT_NUM / 2);
+		do_div(tmp_data, HDMIRX_MODETCLK_CNT_NUM);
+		tmds_clk = tmp_data;
+		if (!htotal || !vtotal || bt->interlaced || vtotal > 3000) {
+			dev_err(rk628->dev, "timing err, %s htotal:%d, vtotal:%d\n",
+				bt->interlaced ? "interlaced is not supported," : "",
+				htotal, vtotal);
+			goto TIMING_ERR;
+		}
+
+		rk628_i2c_read(rk628, HDMI_RX_MD_HT0, &val);
+		modetclk_cnt_hs = val & 0xffff;
+		hs = (tmdsclk_cnt * modetclk_cnt_hs + HDMIRX_MODETCLK_CNT_NUM / 2) /
+			HDMIRX_MODETCLK_CNT_NUM;
+
+		rk628_i2c_read(rk628, HDMI_RX_MD_VSC, &val);
+		modetclk_cnt_vs = val & 0xffff;
+		vs = (tmdsclk_cnt * modetclk_cnt_vs + HDMIRX_MODETCLK_CNT_NUM / 2) /
+			HDMIRX_MODETCLK_CNT_NUM;
+		vs = (vs + htotal / 2) / htotal;
+
+		if ((hofs_pix < hs) || (htotal < (hact + hofs_pix)) ||
+				(vtotal < (vact + vs + vbp)) || !vs) {
+			dev_err(rk628->dev, "timing err, total:%dx%d, act:%dx%d, hofs:%d, hs:%d, vs:%d, vbp:%d\n",
+				htotal, vtotal, hact, vact, hofs_pix, hs, vs, vbp);
+			goto TIMING_ERR;
+		}
+		hbp = hofs_pix - hs;
+		hfp = htotal - hact - hofs_pix;
+		vfp = vtotal - vact - vs - vbp;
+
+		if (video_fmt == BUS_FMT_YUV420) {
+			//format:color depth, 5: 10bit, 4: 8bit
+			if (format == 5) {
+				htotal = htotal * 2 * 8 / 10;
+				hact = hact * 2 * 8 / 10;
+				hfp = hfp * 2 * 8 / 10;
+				hbp = hbp * 2 * 8 / 10;
+				hs = hs * 2 * 8 / 10;
+				rk628->is_10bit = true;
+			} else {
+				htotal *= 2;
+				hact *= 2;
+				hfp *= 2;
+				hbp *= 2;
+				hs *= 2;
+			}
+		}
+
+		rk628_dbg(rk628, "cnt_num:%d, tmds_cnt:%d, hs_cnt:%d, vs_cnt:%d, hofs:%d\n",
+			  HDMIRX_MODETCLK_CNT_NUM, tmdsclk_cnt, modetclk_cnt_hs,
+			  modetclk_cnt_vs, hofs_pix);
+	}
+
+	rk628_dbg(rk628, "get current aviif:  vic:%d, color_range: %s, color_space %s",
+		 vic, bus_color_range_str[color_range], bus_color_space_str[color_space]);
+
 	if (rk628->version >= RK628F_VERSION)
 		fps = tmds_clk  / (htotal * vtotal);
 	else
 		fps = (tmds_clk + (htotal * vtotal) / 2) / (htotal * vtotal);
-
-	rk628_i2c_read(rk628, HDMI_RX_MD_HT0, &val);
-	modetclk_cnt_hs = val & 0xffff;
-	hs = (tmdsclk_cnt * modetclk_cnt_hs + HDMIRX_MODETCLK_CNT_NUM / 2) /
-		HDMIRX_MODETCLK_CNT_NUM;
-
-	rk628_i2c_read(rk628, HDMI_RX_MD_VSC, &val);
-	modetclk_cnt_vs = val & 0xffff;
-	vs = (tmdsclk_cnt * modetclk_cnt_vs + HDMIRX_MODETCLK_CNT_NUM / 2) /
-		HDMIRX_MODETCLK_CNT_NUM;
-	vs = (vs + htotal / 2) / htotal;
-
-	if ((hofs_pix < hs) || (htotal < (hact + hofs_pix)) ||
-			(vtotal < (vact + vs + vbp)) || !vs) {
-		dev_err(rk628->dev, "timing err, total:%dx%d, act:%dx%d, hofs:%d, hs:%d, vs:%d, vbp:%d\n",
-			htotal, vtotal, hact, vact, hofs_pix, hs, vs, vbp);
-		goto TIMING_ERR;
-	}
-	hbp = hofs_pix - hs;
-	hfp = htotal - hact - hofs_pix;
-	vfp = vtotal - vact - vs - vbp;
-
-	rk628_i2c_read(rk628, HDMI_RX_PDEC_AVI_PB, &val);
-	vic = (val & VID_IDENT_CODE_MASK) >> 24;
-	video_fmt = rk628_hdmirx_get_format(rk628);
-	color_range = rk628_hdmirx_get_range(rk628);
-	color_space = rk628_hdmirx_get_color_space(rk628);
-	if (video_fmt == BUS_FMT_YUV420) {
-		htotal *= 2;
-		hact *= 2;
-		hfp *= 2;
-		hbp *= 2;
-		hs *= 2;
-	}
-
-	rk628_dbg(rk628, "cnt_num:%d, tmds_cnt:%d, hs_cnt:%d, vs_cnt:%d, hofs:%d\n",
-		 HDMIRX_MODETCLK_CNT_NUM, tmdsclk_cnt, modetclk_cnt_hs, modetclk_cnt_vs, hofs_pix);
-	rk628_dbg(rk628, "get current aviif:  vic:%d, color_range: %s, color_space %s",
-		 vic, bus_color_range_str[color_range], bus_color_space_str[color_space]);
-
 	bt->width = hact;
 	bt->height = vact;
 	bt->hfrontporch = hfp;
@@ -1645,8 +1793,16 @@ static int rk628_hdmirx_read_timing(struct rk628 *rk628,
 		bt->il_vsync = bt->vsync + 1;
 		bt->pixelclock /= 2;
 	}
-	if (video_fmt == BUS_FMT_YUV420)
-		bt->pixelclock *= 2;
+	if (!match) {
+		if (video_fmt == BUS_FMT_YUV420) {
+			if (format == 5) {
+				bt->pixelclock = bt->pixelclock * 8 * 2;
+				do_div(bt->pixelclock, 10);
+			} else {
+				bt->pixelclock *= 2;
+			}
+		}
+	}
 
 	if (vact == 1080 && vtotal > 1500)
 		goto TIMING_ERR;
@@ -1703,7 +1859,6 @@ int rk628_hdmirx_get_timings(struct rk628 *rk628,
 {
 	int i, cnt = 0, ret = 0;
 	u32 last_w, last_h;
-	u32 val;
 	u8 last_fmt;
 	struct v4l2_bt_timings *bt = &timings->bt;
 
@@ -1747,17 +1902,6 @@ int rk628_hdmirx_get_timings(struct rk628 *rk628,
 		ret = -EINVAL;
 	}
 
-	if (rk628->version >= RK628F_VERSION) {
-		val = DIV_ROUND_CLOSEST_ULL(1188000000, bt->pixelclock);
-		val *= bt->pixelclock;
-		if (bt->pixelclock > 594000000) {
-			/* set pll rate according hdmirx tmds clk */
-			rk628_clk_set_rate(rk628, CGU_CLK_CPLL, val);
-			rk628_dbg(rk628, "set CPLL to %d\n", val);
-			msleep(50);
-		}
-	}
-
 	return ret;
 }
 EXPORT_SYMBOL(rk628_hdmirx_get_timings);
@@ -1766,6 +1910,7 @@ u8 rk628_hdmirx_get_range(struct rk628 *rk628)
 {
 	u8 color_range, yuv_range;
 	u32 val, vic, fmt, avi_hb;
+	bool dvi;
 
 	rk628_i2c_read(rk628, HDMI_RX_PDEC_AVI_PB, &val);
 	rk628_i2c_read(rk628, HDMI_RX_PDEC_AVI_HB, &avi_hb);
@@ -1773,6 +1918,8 @@ u8 rk628_hdmirx_get_range(struct rk628 *rk628)
 	yuv_range = (avi_hb & YUV_COLORRANGE_MASK) >> 30;
 	vic = (val & VID_IDENT_CODE_MASK) >> 24;
 	fmt = (val & VIDEO_FORMAT_MASK) >> 5;
+	rk628_i2c_read(rk628, HDMI_RX_PDEC_STS, &val);
+	dvi = !!(val & DVI_DET);
 	if (fmt != HDMIRX_RGB888) {
 		if (yuv_range == HDMIRX_YCC_LIMIT)
 			color_range = HDMIRX_LIMIT_RANGE;
@@ -1780,11 +1927,13 @@ u8 rk628_hdmirx_get_range(struct rk628 *rk628)
 			color_range = HDMIRX_FULL_RANGE;
 		else
 			color_range = HDMIRX_DEFAULT_RANGE;
-	}
-	if (fmt == HDMIRX_RGB888 && color_range == HDMIRX_DEFAULT_RANGE) {
-		(vic) ?
-		(color_range = HDMIRX_LIMIT_RANGE) :
-		(color_range = HDMIRX_FULL_RANGE);
+	} else {
+		if (dvi)
+			color_range = HDMIRX_FULL_RANGE;
+		if (color_range == HDMIRX_DEFAULT_RANGE)
+			((vic >= 2) && (vic <= 127)) ?
+			(color_range = HDMIRX_LIMIT_RANGE) :
+			(color_range = HDMIRX_FULL_RANGE);
 	}
 
 	return color_range;
@@ -1835,11 +1984,11 @@ void rk628_hdmirx_controller_reset(struct rk628 *rk628)
 	udelay(10);
 	rk628_control_deassert(rk628, RGU_HDMIRX);
 	rk628_control_deassert(rk628, RGU_HDMIRX_PON);
-	udelay(10);
-	rk628_i2c_write(rk628, HDMI_RX_DMI_SW_RST, 0x000101ff);
-	rk628_i2c_write(rk628, HDMI_RX_DMI_DISABLE_IF, 0x00000000);
-	rk628_i2c_write(rk628, HDMI_RX_DMI_DISABLE_IF, 0x0000017f);
-	rk628_i2c_write(rk628, HDMI_RX_DMI_DISABLE_IF, 0x0001017f);
+	usleep_range(20 * 1000, 20 * 1100);
+	rk628_hdmirx_write_nolock(rk628, HDMI_RX_DMI_SW_RST, 0x000101ff);
+	rk628_hdmirx_write_nolock(rk628, HDMI_RX_DMI_DISABLE_IF, 0x00000000);
+	rk628_hdmirx_write_nolock(rk628, HDMI_RX_DMI_DISABLE_IF, 0x0000017f);
+	rk628_hdmirx_write_nolock(rk628, HDMI_RX_DMI_DISABLE_IF, 0x0001017f);
 	mutex_unlock(&rk628->rst_lock);
 }
 EXPORT_SYMBOL(rk628_hdmirx_controller_reset);
@@ -1863,9 +2012,28 @@ bool rk628_hdmirx_scdc_ced_err(struct rk628 *rk628)
 }
 EXPORT_SYMBOL(rk628_hdmirx_scdc_ced_err);
 
+bool rk628_hdmirx_is_locked(struct rk628 *rk628)
+{
+	u32 val;
+
+	rk628_i2c_read(rk628, HDMI_RX_SCDC_REGS1, &val);
+	if (!(val & 0x100))
+		return false;
+	if (!(val & 0x200))
+		return false;
+	if (!(val & 0x400))
+		return false;
+	if (!(val & 0x800))
+		return false;
+
+	return true;
+}
+EXPORT_SYMBOL(rk628_hdmirx_is_locked);
+
 bool rk628_hdmirx_is_signal_change_ists(struct rk628 *rk628, u32 md_ints, u32 pdec_ints)
 {
 	u32 md_mask, pded_madk;
+	u8 video_fmt, color_range, color_space;
 
 	md_mask = VACT_LIN_ISTS | HACT_PIX_ISTS |
 		  HS_CLK_ISTS | DE_ACTIVITY_ISTS |
@@ -1874,8 +2042,17 @@ bool rk628_hdmirx_is_signal_change_ists(struct rk628 *rk628, u32 md_ints, u32 pd
 		return true;
 
 	pded_madk = AVI_CKS_CHG_ISTS;
-	if (pdec_ints & pded_madk)
-		return true;
+	if (pdec_ints & pded_madk) {
+		video_fmt = rk628_hdmirx_get_format(rk628);
+		if (rk628->color_format != video_fmt)
+			return true;
+		color_range = rk628_hdmirx_get_range(rk628);
+		if (rk628->color_range != color_range)
+			return true;
+		color_space = rk628_hdmirx_get_color_space(rk628);
+		if (rk628->color_space != color_space)
+			return true;
+	}
 
 	return false;
 }
@@ -2061,6 +2238,7 @@ static int rk628_hdmirx_status_show(struct seq_file *s, void *v)
 	bool plugin;
 	u32 val, htot, vtot, fps, format;
 	u8 fmt, range, space;
+	struct hdr_metadata_infoframe hdmi_metadata;
 
 	plugin = rk628_hdmirx_tx_5v_power_detect(rk628->hdmirx_det_gpio);
 	seq_printf(s, "status: %s\n",  plugin ? "plugin" : "plugout");
@@ -2120,6 +2298,41 @@ static int rk628_hdmirx_status_show(struct seq_file *s, void *v)
 		seq_printf(s, "%s\n", bus_color_space_str[space]);
 	else
 		seq_puts(s, "Unknown\n");
+
+	seq_puts(s, "EOTF: ");
+	if (!rk628_hdmirx_get_hdr_matedata(rk628, &hdmi_metadata)) {
+		switch (hdmi_metadata.eotf & 0x7) {
+		case HDMI_EOTF_TRADITIONAL_GAMMA_SDR:
+			seq_puts(s, "SDR");
+			break;
+		case HDMI_EOTF_TRADITIONAL_GAMMA_HDR:
+			seq_puts(s, "HDR");
+			break;
+		case HDMI_EOTF_SMPTE_ST2084:
+			seq_puts(s, "ST2084");
+			break;
+		case HDMI_EOTF_BT_2100_HLG:
+			seq_puts(s, "HLG");
+			break;
+		default:
+			seq_puts(s, "Not Defined\n");
+			return 0;
+		}
+		seq_printf(s, "\nx0: %d", hdmi_metadata.display_primaries[0].x);
+		seq_printf(s, "\t\t\t\ty0: %d\n", hdmi_metadata.display_primaries[0].y);
+		seq_printf(s, "x1: %d", hdmi_metadata.display_primaries[1].x);
+		seq_printf(s, "\t\t\t\ty1: %d\n", hdmi_metadata.display_primaries[1].y);
+		seq_printf(s, "x2: %d", hdmi_metadata.display_primaries[2].x);
+		seq_printf(s, "\t\t\t\ty2: %d\n", hdmi_metadata.display_primaries[2].y);
+		seq_printf(s, "white x: %d", hdmi_metadata.white_point.x);
+		seq_printf(s, "\t\t\twhite y: %d\n", hdmi_metadata.white_point.y);
+		seq_printf(s, "max lum: %d", hdmi_metadata.max_display_mastering_luminance);
+		seq_printf(s, "\t\t\tmin lum: %d\n", hdmi_metadata.min_display_mastering_luminance);
+		seq_printf(s, "max cll: %d", hdmi_metadata.max_cll);
+		seq_printf(s, "\t\t\tmax fall: %d\n", hdmi_metadata.max_fall);
+	} else {
+		seq_puts(s, "Off\n");
+	}
 
 	return 0;
 }

@@ -43,13 +43,17 @@ struct analogix_dp_plat_data {
 	struct drm_connector *connector;
 	bool skip_connector;
 	bool ssc;
+	bool support_dp_mode;
 
 	bool split_mode;
 	bool dual_channel_mode;
+	bool dual_channel_swap;
 
 	/* split with other display interface */
 	bool dual_connector_split;
 	bool left_display;
+
+	bool disable_psr;
 
 	u8 max_bpc;
 

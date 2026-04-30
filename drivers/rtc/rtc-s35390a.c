@@ -344,7 +344,7 @@ static int s35390a_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 		return err;
 
 	if (alm->enabled)
-		sts = S35390A_INT2_MODE_ALARM;
+		sts = S35390A_INT2_MODE_ALARM | S35390A_INT2_MODE_32K;
 	else
 		sts = S35390A_INT2_MODE_NOINTR;
 
@@ -460,22 +460,6 @@ static int s35390a_rtc_ioctl(struct device *dev, unsigned int cmd,
 	return 0;
 }
 
-#ifdef CONFIG_PM_SLEEP
-static int s35390a_resume(struct device *dev)
-{
-	struct i2c_client *client = to_i2c_client(dev);
-	struct s35390a *s35390a = i2c_get_clientdata(client);
-	char buf;
-
-	buf = S35390A_INT2_MODE_32K;
-	s35390a_set_reg(s35390a, S35390A_CMD_STATUS2, &buf, sizeof(buf));
-
-	return 0;
-}
-#endif
-
-static SIMPLE_DEV_PM_OPS(s35390a_pm_ops, NULL, s35390a_resume);
-
 static const struct rtc_class_ops s35390a_rtc_ops = {
 	.read_time	= s35390a_rtc_read_time,
 	.set_time	= s35390a_rtc_set_time,
@@ -483,6 +467,45 @@ static const struct rtc_class_ops s35390a_rtc_ops = {
 	.read_alarm	= s35390a_rtc_read_alarm,
 	.ioctl          = s35390a_rtc_ioctl,
 };
+
+static irqreturn_t s35390a_irq(int irq, void *dev_id)
+{
+	int err;
+	char sts = 0;
+	char status1;
+	struct s35390a *s35390a = (struct s35390a *)dev_id;
+	struct i2c_client *client = s35390a->client[0];
+
+	rtc_lock(s35390a->rtc);
+
+	err = s35390a_read_status(s35390a, &status1);
+	if (err < 0) {
+		dev_err(&client->dev, "read status failure\n");
+		goto out;
+	}
+
+	if (status1 & S35390A_FLAG_INT2) {
+		/* clear pending interrupt (in STATUS1 only), if any */
+		err = s35390a_get_reg(s35390a, S35390A_CMD_STATUS1, &sts, sizeof(sts));
+		if (err < 0) {
+			dev_err(&client->dev, "read S35390A_CMD_STATUS1 failure\n");
+			goto out;
+		}
+
+		sts = S35390A_INT2_MODE_NOINTR | S35390A_INT2_MODE_32K;
+
+		/* disable interrupt */
+		err = s35390a_set_reg(s35390a, S35390A_CMD_STATUS2, &sts, sizeof(sts));
+		if (err < 0) {
+			dev_err(&client->dev, "clear interrupt failure\n");
+			goto out;
+		}
+		rtc_update_irq(s35390a->rtc, 1, RTC_AF);
+	}
+out:
+	rtc_unlock(s35390a->rtc);
+	return IRQ_HANDLED;
+}
 
 static int s35390a_probe(struct i2c_client *client)
 {
@@ -562,6 +585,18 @@ static int s35390a_probe(struct i2c_client *client)
 	set_bit(RTC_FEATURE_ALARM_RES_MINUTE, s35390a->rtc->features);
 	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, s35390a->rtc->features );
 
+	if (client->irq > 0) {
+		err = devm_request_threaded_irq(&client->dev, client->irq,
+						NULL, s35390a_irq,
+						IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+						client->name, s35390a);
+		if (err < 0) {
+			dev_err(&client->dev, "irq %d request failed, %d\n",
+				client->irq, err);
+			return err;
+		}
+	}
+
 	if (status1 & S35390A_FLAG_INT2)
 		rtc_update_irq(s35390a->rtc, 1, RTC_AF);
 
@@ -571,7 +606,6 @@ static int s35390a_probe(struct i2c_client *client)
 static struct i2c_driver s35390a_driver = {
 	.driver		= {
 		.name	= "rtc-s35390a",
-		.pm	= &s35390a_pm_ops,
 		.of_match_table = of_match_ptr(s35390a_of_match),
 	},
 	.probe_new	= s35390a_probe,

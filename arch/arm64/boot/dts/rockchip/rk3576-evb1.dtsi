@@ -141,6 +141,17 @@
 		vin-supply = <&vcc_3v3_s0>;
 	};
 
+	vcc3v3_pcie1: vcc3v3-pcie1 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_pcie1";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		enable-active-high;
+		gpios = <&gpio3 RK_PD4 GPIO_ACTIVE_HIGH>;
+		startup-delay-us = <5000>;
+		vin-supply = <&vcc12v_dcin>;
+	};
+
 	vcc5v0_host: vcc5v0-host {
 		compatible = "regulator-fixed";
 		regulator-name = "vcc5v0_host";
@@ -205,6 +216,7 @@
 
 &dp {
 	status = "okay";
+	svid = <0xff01>;
 };
 
 &dp0 {
@@ -300,6 +312,11 @@
 	status = "okay";
 };
 
+&hynitron {
+	status = "okay";
+	power-supply = <&vcc3v3_lcd_n>;
+};
+
 &i2c2 {
 	status = "okay";
 
@@ -330,6 +347,7 @@
 				<PDO_FIXED(5000, 1000, PDO_FIXED_USB_COMM)>;
 			source-pdos =
 				<PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
+			mode-switch = <&dp>;
 
 			altmodes {
 				#address-cells = <1>;
@@ -435,15 +453,23 @@
 	status = "okay";
 };
 
+&pcie1 {
+	reset-gpios = <&gpio4 RK_PC4 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&vcc3v3_pcie1>;
+	status = "disabled";
+};
+
 &pdm1 {
 	status = "disabled";
-	pinctrl-names = "default";
-	pinctrl-0 = <&pdm1m1_clk0
-		     &pdm1m1_clk1
-		     &pdm1m1_sdi0
+	pinctrl-names = "default", "idle", "clk";
+	pinctrl-0 = <&pdm1m1_sdi0
 		     &pdm1m1_sdi1
 		     &pdm1m1_sdi2
 		     &pdm1m1_sdi3>;
+	pinctrl-1 = <&pdm1m1_clk0_idle
+		     &pdm1m1_clk1_idle>;
+	pinctrl-2 = <&pdm1m1_clk0
+		     &pdm1m1_clk1>;
 };
 
 &pinctrl {
@@ -544,6 +570,9 @@
 };
 
 &ufs {
+	vcc-supply = <&vcc_ufs_s0>;
+	vccq-supply = <&vcc1v2_ufs_vccq_s0>;
+	vccq2-supply = <&vcc1v8_ufs_vccq2_s0>;
 	status = "okay";
 };
 

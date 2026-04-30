@@ -436,6 +436,7 @@ static long maxim4c_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	struct rkmodule_csi_dphy_param *dphy_param;
 	struct rkmodule_capture_info *capture_info;
 	struct rkmodule_channel_info *ch_info;
+	u32 stream = 0;
 	long ret = 0;
 
 	dev_dbg(&maxim4c->client->dev, "ioctl cmd = 0x%08x\n", cmd);
@@ -473,6 +474,17 @@ static long maxim4c_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		ch_info = (struct rkmodule_channel_info *)arg;
 		ret = maxim4c_get_channel_info(maxim4c, ch_info);
 		break;
+	case RKMODULE_SET_QUICK_STREAM:
+		stream = *((u32 *)arg);
+
+		if (stream)
+			ret = maxim4c_mipi_csi_output(maxim4c, true);
+		else
+			ret = maxim4c_mipi_csi_output(maxim4c, false);
+
+		dev_info(&maxim4c->client->dev,
+			"set quick stream = %d: mipi csi output ret = %ld\n", stream, ret);
+		break;
 	default:
 		ret = -ENOIOCTLCMD;
 		break;
@@ -491,6 +503,7 @@ static long maxim4c_compat_ioctl32(struct v4l2_subdev *sd, unsigned int cmd,
 	struct rkmodule_csi_dphy_param *dphy_param;
 	struct rkmodule_capture_info  *capture_info;
 	struct rkmodule_channel_info *ch_info;
+	u32 stream = 0;
 	long ret = 0;
 
 	switch (cmd) {
@@ -598,6 +611,13 @@ static long maxim4c_compat_ioctl32(struct v4l2_subdev *sd, unsigned int cmd,
 		}
 		kfree(ch_info);
 		break;
+	case RKMODULE_SET_QUICK_STREAM:
+		ret = copy_from_user(&stream, up, sizeof(u32));
+		if (!ret)
+			ret = maxim4c_ioctl(sd, cmd, &stream);
+		else
+			ret = -EFAULT;
+		break;
 	default:
 		ret = -ENOIOCTLCMD;
 		break;
@@ -615,21 +635,21 @@ static int __maxim4c_start_stream(maxim4c_t *maxim4c)
 	u8 link_mask = 0, link_freq_idx = 0;
 	u8 video_pipe_mask = 0;
 
-#if MAXIM4C_LOCAL_DES_ON_OFF_EN
+	if (maxim4c->local_power_off_enable != 0) {
 #if MAXIM4C_TEST_PATTERN
-	ret = maxim4c_pattern_hw_init(maxim4c);
-	if (ret) {
-		dev_err(dev, "test pattern hw init error\n");
-		return ret;
-	}
+		ret = maxim4c_pattern_hw_init(maxim4c);
+		if (ret) {
+			dev_err(dev, "test pattern hw init error\n");
+			return ret;
+		}
 #else
-	ret = maxim4c_module_hw_init(maxim4c);
-	if (ret) {
-		dev_err(dev, "maxim4c module hw init error\n");
-		return ret;
-	}
+		ret = maxim4c_module_hw_init(maxim4c);
+		if (ret) {
+			dev_err(dev, "maxim4c module hw init error\n");
+			return ret;
+		}
 #endif /* MAXIM4C_TEST_PATTERN */
-#endif /* MAXIM4C_LOCAL_DES_ON_OFF_EN */
+	}
 
 	link_mask = maxim4c->gmsl_link.link_enable_mask;
 	video_pipe_mask = maxim4c->video_pipe.pipe_enable_mask;
@@ -741,7 +761,7 @@ static int __maxim4c_stop_stream(maxim4c_t *maxim4c)
 		disable_irq(maxim4c->hot_plug_irq);
 
 	if (maxim4c->hot_plug_work.state_check_wq)
-		cancel_delayed_work_sync(&maxim4c->hot_plug_work.state_d_work);
+		cancel_delayed_work(&maxim4c->hot_plug_work.state_d_work);
 
 	ret |= maxim4c_mipi_csi_output(maxim4c, false);
 	ret |= maxim4c_mipi_txphy_enable(maxim4c, false);
@@ -1162,7 +1182,7 @@ static int maxim4c_initialize_controls(maxim4c_t *maxim4c)
 				V4L2_CID_LINK_FREQ,
 				ARRAY_SIZE(link_freq_items) - 1, 0,
 				link_freq_items);
-	__v4l2_ctrl_s_ctrl(maxim4c->link_freq, mode->link_freq_idx);
+	v4l2_ctrl_s_ctrl(maxim4c->link_freq, mode->link_freq_idx);
 
 	link_freq = link_freq_items[mode->link_freq_idx];
 	dev_info(dev, "mipi_freq_idx = %d, mipi_link_freq = %lld\n",

@@ -2,7 +2,7 @@
 /*
  * Rockchip DLP (Digital Loopback) Driver
  *
- * Copyright (c) 2022 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2022 Rockchip Electronics Co., Ltd.
  * Author: Sugar Zhang <sugar.zhang@rock-chips.com>
  *
  */
@@ -681,7 +681,7 @@ static int process_capture(struct snd_soc_component *component,
 	snd_pcm_sframes_t frames = 0;
 	snd_pcm_sframes_t frames_consumed = 0, frames_residue = 0, frames_tmp = 0;
 	snd_pcm_sframes_t ofs = 0;
-	snd_pcm_uframes_t appl_ptr;
+	uint64_t appl_ptr;
 	int ofs_cap, ofs_play, size_cap, size_play;
 	int i = 0, j = 0, ret = 0;
 	bool free_ref = false, mix = false;
@@ -695,7 +695,9 @@ static int process_capture(struct snd_soc_component *component,
 	dma_ptr = runtime->dma_area + hwoff;
 	cbuf = drd->buf;
 
-	appl_ptr = READ_ONCE(runtime->control->appl_ptr);
+	appl_ptr = atomic64_read(&drd->period_elapsed) * drd->period_sz;
+	appl_ptr = div64_u64(appl_ptr, runtime->boundary) * runtime->boundary;
+	appl_ptr += READ_ONCE(runtime->control->appl_ptr);
 
 	memcpy(cbuf, dma_ptr, bytes);
 #ifdef DLP_DBG
@@ -736,7 +738,7 @@ start:
 			drd_put(drd_ref_list_del(dlp, drd_ref));
 			goto _drd_put;
 		} else if ((ofs + frames) > drd_ref->hw_ptr) {
-			dev_dbg(dlp->dev, "applptr: %8lu, ofs': %7ld, refhwptr: %lld, frames: %ld (*)\n",
+			dev_dbg(dlp->dev, "applptr: %8llu, ofs': %7ld, refhwptr: %lld, frames: %ld (*)\n",
 				appl_ptr, ofs, drd_ref->hw_ptr, frames);
 			/*
 			 * should ignore the data that after play stop
@@ -765,7 +767,7 @@ start:
 	/* skip if ofs < 0 and fixup ofs */
 	j = 0;
 	if (ofs < 0) {
-		dev_dbg(dlp->dev, "applptr: %8lu, ofs: %8ld, frames: %ld (*)\n",
+		dev_dbg(dlp->dev, "applptr: %8llu, ofs: %8ld, frames: %ld (*)\n",
 			appl_ptr, ofs, frames);
 		j = -ofs;
 		frames += ofs;
@@ -775,7 +777,7 @@ start:
 
 	ofs %= drd_ref->buf_sz;
 
-	dev_dbg(dlp->dev, "applptr: %8lu, ofs: %8ld, frames: %5ld, refc: %u\n",
+	dev_dbg(dlp->dev, "applptr: %8llu, ofs: %8ld, frames: %5ld, refc: %u\n",
 		appl_ptr, ofs, frames, kref_read(&drd_ref->refcount));
 
 	for (i = 0; i < frames; i++, j++) {
@@ -857,6 +859,62 @@ static int dlp_process(struct snd_soc_component *component,
 	return ret;
 }
 
+/*
+ * MSB check
+ * channel id
+ * as much as more 0/1 stress
+ */
+#define PATTERN8(x)	(0xa0 | (x))
+#define PATTERN16(x)	(0xab00 | (x))
+#define PATTERN32(x)	(0xabcabc00 | (x))
+
+static void snd_fill_pattern_frame(char *buf, int bits, int ch)
+{
+	unsigned char *ptr8 = (unsigned char *)buf;
+	unsigned short *ptr16 = (unsigned short *)buf;
+	unsigned int *ptr32 = (unsigned int *)buf;
+	int i = 0;
+
+	switch (bits) {
+	case 8:
+		for (i = 0; i < ch; i++)
+			ptr8[i] = PATTERN8(i + 1);
+		break;
+	case 16:
+		for (i = 0; i < ch; i++)
+			ptr16[i] = PATTERN16(i + 1);
+		break;
+	case 32:
+		for (i = 0; i < ch; i++)
+			ptr32[i] = PATTERN32(i + 1);
+		break;
+	default:
+		pr_err("invalid bits: %d\n", bits);
+		break;
+	}
+}
+
+static int snd_fill_pattern(struct snd_pcm_substream *substream,
+			    int channels, unsigned long hwoff,
+			    unsigned long bytes)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	snd_pcm_uframes_t frames;
+	void *buf;
+	int i = 0;
+
+	buf = runtime->dma_area + hwoff +
+	      channels * (runtime->dma_bytes / runtime->channels);
+	frames = bytes_to_frames(runtime, bytes);
+
+	for (i = 0; i < frames; i++) {
+		snd_fill_pattern_frame(buf, runtime->sample_bits, runtime->channels);
+		buf += frames_to_bytes(runtime, 1);
+	}
+
+	return 0;
+}
+
 int dlp_copy_user(struct snd_soc_component *component,
 		  struct snd_pcm_substream *substream,
 		  int channel, unsigned long hwoff,
@@ -874,9 +932,12 @@ int dlp_copy_user(struct snd_soc_component *component,
 	dma_ptr = runtime->dma_area + hwoff +
 		  channel * (runtime->dma_bytes / runtime->channels);
 
-	if (is_playback)
-		if (copy_from_user(dma_ptr, buf, bytes))
+	if (is_playback) {
+		if (IS_ENABLED(CONFIG_SND_PCM_PATTERN_DEBUG))
+			snd_fill_pattern(substream, channel, hwoff, bytes);
+		else if (copy_from_user(dma_ptr, buf, bytes))
 			return -EFAULT;
+	}
 
 	ret = dlp_process(component, substream, hwoff, buf, bytes);
 	if (!ret)

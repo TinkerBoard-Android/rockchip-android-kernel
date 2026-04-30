@@ -16,6 +16,10 @@
 	status = "disabled";
 };
 
+&hynitron {
+	status = "disabled";
+};
+
 &i2c2_rk628 {
 		panel-backlight = <&backlight>;
 		panel-power-supply = <&vcc3v3_lcd0_n>;
@@ -105,6 +109,8 @@
 
 &route_hdmi {
 	status = "okay";
+
+	bridge = <&i2c2_rk628>;
 	force-bus-format = <MEDIA_BUS_FMT_RGB888_1X24>;
 	force-output;
 	force_timing{

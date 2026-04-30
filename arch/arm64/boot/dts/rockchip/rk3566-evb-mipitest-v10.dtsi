@@ -227,6 +227,11 @@
 	power-supply = <&vcc3v3_lcd0_n>;
 };
 
+&hynitron {
+	status = "disabled";
+	power-supply = <&vcc3v3_lcd0_n>;
+};
+
 &hdmi {
 	status = "disabled";
 };
@@ -499,6 +504,7 @@
 		};
 	};
 
+	/delete-node/ wireless-bluetooth;
 	wireless-bluetooth {
 		uart1_gpios: uart1-gpios {
 			rockchip,pins = <4 RK_PB6 RK_FUNC_GPIO &pcfg_pull_none>;

@@ -75,6 +75,8 @@
 		spi4 = &spi4;
 		spi5 = &sfc0;
 		spi6 = &sfc1;
+		spi7 = &flexbus_spi;
+		spi8 = &flexbus_fspi;
 	};
 
 	clocks {
@@ -294,6 +296,13 @@
 			#cooling-cells = <2>;
 			dynamic-power-coefficient = <120>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0x8000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <128>;
+			next-level-cache = <&l2_cache_l>;
 		};
 
 		cpu_l1: cpu@1 {
@@ -305,6 +314,13 @@
 			clocks = <&scmi_clk ARMCLK_L>;
 			operating-points-v2 = <&cluster0_opp_table>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0x8000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <128>;
+			next-level-cache = <&l2_cache_l>;
 		};
 
 		cpu_l2: cpu@2 {
@@ -316,6 +332,13 @@
 			clocks = <&scmi_clk ARMCLK_L>;
 			operating-points-v2 = <&cluster0_opp_table>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0x8000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <128>;
+			next-level-cache = <&l2_cache_l>;
 		};
 
 		cpu_l3: cpu@3 {
@@ -327,6 +350,13 @@
 			clocks = <&scmi_clk ARMCLK_L>;
 			operating-points-v2 = <&cluster0_opp_table>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0x8000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <128>;
+			next-level-cache = <&l2_cache_l>;
 		};
 
 		cpu_b0: cpu@100 {
@@ -340,6 +370,13 @@
 			#cooling-cells = <2>;
 			dynamic-power-coefficient = <320>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0xC000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_cache_b>;
 		};
 
 		cpu_b1: cpu@101 {
@@ -351,6 +388,13 @@
 			clocks = <&scmi_clk ARMCLK_B>;
 			operating-points-v2 = <&cluster1_opp_table>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0xC000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_cache_b>;
 		};
 
 		cpu_b2: cpu@102 {
@@ -362,6 +406,13 @@
 			clocks = <&scmi_clk ARMCLK_B>;
 			operating-points-v2 = <&cluster1_opp_table>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0xC000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_cache_b>;
 		};
 
 		cpu_b3: cpu@103 {
@@ -373,6 +424,31 @@
 			clocks = <&scmi_clk ARMCLK_B>;
 			operating-points-v2 = <&cluster1_opp_table>;
 			cpu-idle-states = <&CPU_SLEEP>;
+			i-cache-size = <0xC000>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_cache_b>;
+		};
+
+		l2_cache_l: l2-cache-cluster0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x80000>;
+			cache-line-size = <64>;
+			cache-sets = <512>;
+		};
+
+		l2_cache_b: l2-cache-cluster1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x100000>;
+			cache-line-size = <64>;
+			cache-sets = <1024>;
 		};
 
 		idle-states {
@@ -394,9 +470,26 @@
 		opp-shared;
 		rockchip,opp-shared-cci;
 
-		nvmem-cells = <&cpul_leakage>, <&cpul_opp_info>;
-		nvmem-cell-names = "leakage", "opp-info";
+		nvmem-cells = <&cpul_leakage>, <&cpul_opp_info>,
+			      <&specification_serial_number>, <&test_version>;
+		nvmem-cell-names = "leakage", "opp-info",
+				   "specification_serial_number", "test_version";
+		rockchip,supported-hw;
 
+		rockchip,pvtm-hw = <0x06>;
+		rockchip,pvtm-voltage-sel-hw = <
+			0	1744	0
+			1745	1774	1
+			1775	1804	2
+			1805	1839	3
+			1840	1874	4
+			1875	1909	5
+			1910	1949	6
+			1950	1989	7
+			1990	2029	8
+			2030	2069	9
+			2070	9999	10
+		>;
 		rockchip,pvtm-voltage-sel = <
 			0	1764	0
 			1765	1789	1
@@ -429,7 +522,6 @@
 			495000	4
 		>;
 		intermediate-threshold-freq = <816000>;
-		rockchip,early-suspend-freq = <1800000>;
 		rockchip,reboot-freq = <1416000>;
 
 		rockchip,temp-hysteresis = <5000>;
@@ -437,27 +529,32 @@
 		rockchip,low-temp-min-volt = <800000>;
 
 		opp-408000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <408000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-600000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <600000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-816000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <816000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-1008000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1008000000>;
 			opp-microvolt = <712500 712500 950000>;
 			opp-microvolt-L0 = <725000 725000 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-1200000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1200000000>;
 			opp-microvolt = <712500 712500 950000>;
 			opp-microvolt-L0 = <737500 737500 950000>;
@@ -465,6 +562,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-1416000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1416000000>;
 			opp-microvolt = <712500 712500 950000>;
 			opp-microvolt-L0 = <775000 775000 950000>;
@@ -476,6 +574,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-1608000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1608000000>;
 			opp-microvolt = <812500 812500 950000>;
 			opp-microvolt-L1 = <800000 800000 950000>;
@@ -491,6 +590,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-1800000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1800000000>;
 			opp-microvolt = <887500 887500 950000>;
 			opp-microvolt-L1 = <875000 875000 950000>;
@@ -506,7 +606,25 @@
 			clock-latency-ns = <40000>;
 			opp-suspend;
 		};
+		/* The Max frequency of RK3576S cluster0 is 1920MHz */
+		opp-s-1920000000 {
+			opp-supported-hw = <0x08 0xffff>;
+			opp-hz = /bits/ 64 <1920000000>;
+			opp-microvolt = <925000 92500 950000>;
+			opp-microvolt-L1 = <912500 912500 950000>;
+			opp-microvolt-L2 = <900000 900000 950000>;
+			opp-microvolt-L3 = <887500 887500 950000>;
+			opp-microvolt-L4 = <875000 875000 950000>;
+			opp-microvolt-L5 = <862500 862500 950000>;
+			opp-microvolt-L6 = <850000 850000 950000>;
+			opp-microvolt-L7 = <837500 837500 950000>;
+			opp-microvolt-L8 = <825000 825000 950000>;
+			opp-microvolt-L9 = <812500 812500 950000>;
+			opp-microvolt-L10 = <800000 800000 950000>;
+			clock-latency-ns = <40000>;
+		};
 		opp-2016000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <2016000000>;
 			opp-microvolt = <950000 950000 950000>;
 			opp-microvolt-L1 = <937500 937500 950000>;
@@ -521,6 +639,96 @@
 			opp-microvolt-L10 = <825000 825000 950000>;
 			clock-latency-ns = <40000>;
 		};
+
+		/* RK3576J/M cluster0 OPPs */
+		opp-j-m-408000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <408000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-600000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <600000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-816000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <816000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1008000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1008000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1200000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1200000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1416000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1416000000>;
+			opp-microvolt = <750000 750000 950000>;
+			opp-microvolt-L0 = <775000 775000 950000>;
+			opp-microvolt-L1 = <762500 762500 950000>;
+			clock-latency-ns = <40000>;
+			opp-suspend;
+		};
+		cluster0_opp_j_m_1608000000: opp-j-m-1608000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1608000000>;
+			opp-microvolt = <825000 825000 950000>;
+			opp-microvolt-L1 = <812500 812500 950000>;
+			opp-microvolt-L2 = <800000 800000 950000>;
+			opp-microvolt-L3 = <787500 787500 950000>;
+			opp-microvolt-L4 = <787500 787500 950000>;
+			opp-microvolt-L5 = <775000 775000 950000>;
+			opp-microvolt-L6 = <762500 762500 950000>;
+			opp-microvolt-L7 = <750000 750000 950000>;
+			opp-microvolt-L8 = <750000 750000 950000>;
+			opp-microvolt-L9 = <750000 750000 950000>;
+			opp-microvolt-L10 = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		cluster0_opp_j_m_1800000000: opp-j-m-1800000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1800000000>;
+			opp-microvolt = <887500 887500 950000>;
+			opp-microvolt-L1 = <875000 875000 950000>;
+			opp-microvolt-L2 = <862500 862500 950000>;
+			opp-microvolt-L3 = <850000 850000 950000>;
+			opp-microvolt-L4 = <837500 837500 950000>;
+			opp-microvolt-L5 = <825000 825000 950000>;
+			opp-microvolt-L6 = <812500 812500 950000>;
+			opp-microvolt-L7 = <800000 800000 950000>;
+			opp-microvolt-L8 = <787500 787500 950000>;
+			opp-microvolt-L9 = <775000 775000 950000>;
+			opp-microvolt-L10 = <762500 762500 950000>;
+			clock-latency-ns = <40000>;
+		};
+		cluster0_opp_j_m_1920000000: opp-j-m-1920000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1920000000>;
+			opp-microvolt = <937500 937500 950000>;
+			opp-microvolt-L1 = <925000 925000 950000>;
+			opp-microvolt-L2 = <912500 912500 950000>;
+			opp-microvolt-L3 = <900000 900000 950000>;
+			opp-microvolt-L4 = <887500 887500 950000>;
+			opp-microvolt-L5 = <875000 875000 950000>;
+			opp-microvolt-L6 = <862500 862500 950000>;
+			opp-microvolt-L7 = <850000 850000 950000>;
+			opp-microvolt-L8 = <837500 837500 950000>;
+			opp-microvolt-L9 = <825000 825000 950000>;
+			opp-microvolt-L10 = <812500 812500 950000>;
+			clock-latency-ns = <40000>;
+		};
+
 	};
 
 	cluster1_opp_table: cluster1-opp-table {
@@ -528,9 +736,26 @@
 		opp-shared;
 		rockchip,cpu-freq-percent = <90>;
 
-		nvmem-cells = <&cpub_leakage>, <&cpub_opp_info>;
-		nvmem-cell-names = "leakage", "opp-info";
+		nvmem-cells = <&cpub_leakage>, <&cpub_opp_info>,
+			      <&specification_serial_number>, <&test_version>;
+		nvmem-cell-names = "leakage", "opp-info",
+				   "specification_serial_number", "test_version";
+		rockchip,supported-hw;
 
+		rockchip,pvtm-hw = <0x06>;
+		rockchip,pvtm-voltage-sel-hw = <
+			0	1874	0
+			1875	1904	1
+			1905	1934	2
+			1935	1969	3
+			1970	2009	4
+			2010	2049	5
+			2050	2089	6
+			2090	2129	7
+			2130	2169	8
+			2170	2209	9
+			2210	9999	10
+		>;
 		rockchip,pvtm-voltage-sel = <
 			0	1919	0
 			1920	1949	1
@@ -563,7 +788,6 @@
 			495000	4
 		>;
 		intermediate-threshold-freq = <816000>;
-		rockchip,early-suspend-freq = <408000>;
 		rockchip,reboot-freq = <1608000>;
 
 		rockchip,temp-hysteresis = <5000>;
@@ -571,27 +795,32 @@
 		rockchip,low-temp-min-volt = <800000>;
 
 		opp-408000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <408000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 			opp-suspend;
 		};
 		opp-600000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <600000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-816000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <816000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-1008000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1008000000>;
 			opp-microvolt = <712500 712500 950000>;
 			clock-latency-ns = <40000>;
 		};
 		opp-1200000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1200000000>;
 			opp-microvolt = <712500 712500 950000>;
 			opp-microvolt-L0 = <750000 750000 950000>;
@@ -601,6 +830,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-1416000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1416000000>;
 			opp-microvolt = <712500 712500 950000>;
 			opp-microvolt-L0 = <750000 750000 950000>;
@@ -610,6 +840,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-1608000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1608000000>;
 			opp-microvolt = <725000 725000 950000>;
 			opp-microvolt-L0 = <775000 775000 950000>;
@@ -620,6 +851,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-1800000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1800000000>;
 			opp-microvolt = <825000 825000 950000>;
 			opp-microvolt-L1 = <825000 825000 950000>;
@@ -635,6 +867,7 @@
 			clock-latency-ns = <40000>;
 		};
 		opp-2016000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <2016000000>;
 			opp-microvolt = <887500 887500 950000>;
 			opp-microvolt-L1 = <887500 887500 950000>;
@@ -649,7 +882,25 @@
 			opp-microvolt-L10 = <775000 775000 950000>;
 			clock-latency-ns = <40000>;
 		};
+		/* The Max frequency of RK3576S cluster1 is 2112MHz */
+		opp-s-2112000000 {
+			opp-supported-hw = <0x08 0xffff>;
+			opp-hz = /bits/ 64 <2112000000>;
+			opp-microvolt = <937500 937500 950000>;
+			opp-microvolt-L1 = <925000 925000 950000>;
+			opp-microvolt-L2 = <912500 912500 950000>;
+			opp-microvolt-L3 = <900000 900000 950000>;
+			opp-microvolt-L4 = <887500 887500 950000>;
+			opp-microvolt-L5 = <875000 875000 950000>;
+			opp-microvolt-L6 = <862500 862500 950000>;
+			opp-microvolt-L7 = <850000 850000 950000>;
+			opp-microvolt-L8 = <837500 837500 950000>;
+			opp-microvolt-L9 = <825000 825000 950000>;
+			opp-microvolt-L10 = <812500 812500 950000>;
+			clock-latency-ns = <40000>;
+		};
 		opp-2208000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <2208000000>;
 			opp-microvolt = <950000 950000 950000>;
 			opp-microvolt-L1 = <950000 950000 950000>;
@@ -663,6 +914,169 @@
 			opp-microvolt-L9 = <850000 850000 950000>;
 			opp-microvolt-L10 = <837500 837500 950000>;
 			clock-latency-ns = <40000>;
+		};
+
+		/* RK3576J/M cluster1 OPPs */
+		opp-j-m-408000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <408000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+			opp-suspend;
+		};
+		opp-j-m-600000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <600000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-816000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <816000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1008000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1008000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1200000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1200000000>;
+			opp-microvolt = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1416000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1416000000>;
+			opp-microvolt = <750000 750000 950000>;
+			opp-microvolt-L0 = <762500 762500 950000>;
+			clock-latency-ns = <40000>;
+		};
+		opp-j-m-1608000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1608000000>;
+			opp-microvolt = <750000 750000 950000>;
+			opp-microvolt-L0 = <787500 787500 950000>;
+			opp-microvolt-L1 = <775000 775000 950000>;
+			opp-microvolt-L2 = <762500 762500 950000>;
+			clock-latency-ns = <40000>;
+		};
+		cluster1_opp_j_m_1800000000: opp-j-m-1800000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1800000000>;
+			opp-microvolt = <850000 850000 950000>;
+			opp-microvolt-L1 = <837500 837500 950000>;
+			opp-microvolt-L2 = <825000 825000 950000>;
+			opp-microvolt-L3 = <812500 812500 950000>;
+			opp-microvolt-L4 = <800000 800000 950000>;
+			opp-microvolt-L5 = <787500 787500 950000>;
+			opp-microvolt-L6 = <775000 775000 950000>;
+			opp-microvolt-L7 = <762500 762500 950000>;
+			opp-microvolt-L8 = <750000 750000 950000>;
+			opp-microvolt-L9 = <750000 750000 950000>;
+			opp-microvolt-L10 = <750000 750000 950000>;
+			clock-latency-ns = <40000>;
+		};
+		cluster1_opp_j_m_2016000000: opp-j-m-2016000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <2016000000>;
+			opp-microvolt = <912500 912500 950000>;
+			opp-microvolt-L1 = <900000 900000 950000>;
+			opp-microvolt-L2 = <887500 887500 950000>;
+			opp-microvolt-L3 = <875000 875000 950000>;
+			opp-microvolt-L4 = <862500 862500 950000>;
+			opp-microvolt-L5 = <850000 850000 950000>;
+			opp-microvolt-L6 = <837500 837500 950000>;
+			opp-microvolt-L7 = <825000 825000 950000>;
+			opp-microvolt-L8 = <812500 812500 950000>;
+			opp-microvolt-L9 = <800000 800000 950000>;
+			opp-microvolt-L10 = <787500 787500 950000>;
+			clock-latency-ns = <40000>;
+		};
+		cluster1_opp_j_m_2112000000: opp-j-m-2112000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <2112000000>;
+			opp-microvolt = <950000 950000 950000>;
+			opp-microvolt-L1 = <937500 937500 950000>;
+			opp-microvolt-L2 = <925000 925000 950000>;
+			opp-microvolt-L3 = <912500 912500 950000>;
+			opp-microvolt-L4 = <900000 900000 950000>;
+			opp-microvolt-L5 = <887500 887500 950000>;
+			opp-microvolt-L6 = <875000 875000 950000>;
+			opp-microvolt-L7 = <862500 862500 950000>;
+			opp-microvolt-L8 = <850000 850000 950000>;
+			opp-microvolt-L9 = <837500 837500 950000>;
+			opp-microvolt-L10 = <825000 825000 950000>;
+			clock-latency-ns = <40000>;
+		};
+	};
+
+	bus_a72: bus-a72 {
+		compatible = "rockchip,rk3576-bus";
+		rockchip,busfreq-policy = "clkfreq";
+		clocks = <&scmi_clk ARMCLK_B>;
+		clock-names = "bus";
+		operating-points-v2 = <&bus_a72_opp_table>;
+		status = "disabled";
+	};
+
+	bus_a72_opp_table: bus-a72-opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		nvmem-cells = <&log_leakage>, <&specification_serial_number>;
+		nvmem-cell-names = "leakage", "specification_serial_number";
+		rockchip,supported-hw;
+
+		rockchip,leakage-voltage-sel = <
+			1	10	0
+			11	20	1
+			21	254	2
+		>;
+
+		opp-1800000000 {
+			opp-supported-hw = <0xf9 0xffff>;
+			opp-hz = /bits/ 64 <1800000000>;
+			opp-microvolt = <750000 750000 800000>;
+			opp-microvolt-L1 = <725000 725000 800000>;
+			opp-microvolt-L2 = <712500 712500 800000>;
+		};
+		opp-2016000000 {
+			opp-supported-hw = <0xf9 0xffff>;
+			opp-hz = /bits/ 64 <2016000000>;
+			opp-microvolt = <775000 775000 800000>;
+			opp-microvolt-L1 = <750000 750000 800000>;
+			opp-microvolt-L2 = <712500 712500 800000>;
+		};
+		opp-2208000000 {
+			opp-supported-hw = <0xf9 0xffff>;
+			opp-hz = /bits/ 64 <2208000000>;
+			opp-microvolt = <800000 800000 800000>;
+			opp-microvolt-L1 = <775000 775000 800000>;
+			opp-microvolt-L2 = <737500 737500 800000>;
+		};
+
+		opp-j-m-1800000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1800000000>;
+			opp-microvolt = <750000 750000 800000>;
+		};
+		opp-j-m-2016000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <2016000000>;
+			opp-microvolt = <775000 775000 800000>;
+			opp-microvolt-L1 = <750000 750000 800000>;
+			opp-microvolt-L2 = <750000 750000 800000>;
+		};
+		opp-j-m-2208000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <2208000000>;
+			opp-microvolt = <800000 800000 800000>;
+			opp-microvolt-L1 = <775000 775000 800000>;
+			opp-microvolt-L2 = <750000 750000 800000>;
 		};
 	};
 
@@ -752,7 +1166,8 @@
 			       <28 0x00a00045 0x7001>,
 			       <29 0x00a00045 0xb001>,
 			       <30 0x00a00045 0x7001>,
-			       <31 0x00a00045 0x7001>;
+			       <31 0x00a00045 0x7001>,
+			       <59 0x00a00043 0x7003>;
 		status = "disabled";
 	};
 
@@ -845,8 +1260,9 @@
 	dmc_opp_table: dmc-opp-table {
 		compatible = "operating-points-v2";
 
-		nvmem-cells = <&log_leakage>, <&logic_opp_info>;
-		nvmem-cell-names = "leakage", "opp-info";
+		nvmem-cells = <&log_leakage>, <&logic_opp_info>, <&specification_serial_number>;
+		nvmem-cell-names = "leakage", "opp-info", "specification_serial_number";
+		rockchip,supported-hw;
 
 		rockchip,early-min-microvolt = <0 750000>; /* <vdd_ddr vdd_logic> */
 
@@ -860,6 +1276,7 @@
 			21	254	2
 		>;
 		opp-528000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <528000000>;
 			opp-microvolt = <750000 750000 850000>,
 					<750000 750000 800000>;
@@ -869,6 +1286,7 @@
 					   <712500 712500 800000>;
 		};
 		opp-1068000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1068000000>;
 			opp-microvolt = <750000 750000 850000>,
 					<750000 750000 800000>;
@@ -878,6 +1296,7 @@
 					   <712500 712500 800000>;
 		};
 		opp-1560000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <1560000000>;
 			opp-microvolt = <750000 750000 850000>,
 					<750000 750000 800000>;
@@ -887,6 +1306,7 @@
 					   <725000 725000 800000>;
 		};
 		opp-2736000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <2736000000>;
 			opp-microvolt = <825000 825000 850000>,
 					<750000 750000 800000>;
@@ -895,6 +1315,40 @@
 			opp-microvolt-L2 = <775000 775000 850000>,
 					   <725000 725000 800000>;
 		};
+		/* RK3576J/M DMC OPPs */
+		opp-j-m-528000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <528000000>;
+			opp-microvolt = <750000 750000 850000>,
+					<750000 750000 800000>;
+		};
+		opp-j-m-1068000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1068000000>;
+			opp-microvolt = <750000 750000 850000>,
+					<750000 750000 800000>;
+		};
+		opp-j-m-1560000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <1560000000>;
+			opp-microvolt = <750000 750000 850000>,
+					<750000 750000 800000>;
+		};
+		opp-j-m-2736000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <2736000000>;
+			opp-microvolt = <825000 825000 850000>,
+					<750000 750000 800000>;
+			opp-microvolt-L1 = <800000 800000 850000>,
+					   <750000 750000 800000>;
+			opp-microvolt-L2 = <775000 775000 850000>,
+					   <750000 750000 800000>;
+		};
+	};
+
+	dmcdbg: dmcdbg {
+		compatible = "rockchip,rk3576-dmcdbg";
+		status = "disabled";
 	};
 
 	firmware {
@@ -990,7 +1444,6 @@
 	rkcif_dvp: rkcif-dvp {
 		compatible = "rockchip,rkcif-dvp";
 		rockchip,hw = <&rkcif>;
-		iommus = <&rkcif_mmu>;
 		status = "disabled";
 	};
 
@@ -1003,7 +1456,6 @@
 	rkcif_mipi_lvds: rkcif-mipi-lvds {
 		compatible = "rockchip,rkcif-mipi-lvds";
 		rockchip,hw = <&rkcif>;
-		iommus = <&rkcif_mmu>;
 		status = "disabled";
 	};
 
@@ -1034,7 +1486,6 @@
 	rkcif_mipi_lvds1: rkcif-mipi-lvds1 {
 		compatible = "rockchip,rkcif-mipi-lvds";
 		rockchip,hw = <&rkcif>;
-		iommus = <&rkcif_mmu>;
 		status = "disabled";
 	};
 
@@ -1065,7 +1516,6 @@
 	rkcif_mipi_lvds2: rkcif-mipi-lvds2 {
 		compatible = "rockchip,rkcif-mipi-lvds";
 		rockchip,hw = <&rkcif>;
-		iommus = <&rkcif_mmu>;
 		status = "disabled";
 	};
 
@@ -1096,7 +1546,6 @@
 	rkcif_mipi_lvds3: rkcif-mipi-lvds3 {
 		compatible = "rockchip,rkcif-mipi-lvds";
 		rockchip,hw = <&rkcif>;
-		iommus = <&rkcif_mmu>;
 		status = "disabled";
 	};
 
@@ -1127,7 +1576,6 @@
 	rkcif_mipi_lvds4: rkcif-mipi-lvds4 {
 		compatible = "rockchip,rkcif-mipi-lvds";
 		rockchip,hw = <&rkcif>;
-		iommus = <&rkcif_mmu>;
 		status = "disabled";
 	};
 
@@ -1364,6 +1812,7 @@
 		rockchip,sleep-pin-config = <
 			(0
 			| RKPM_SLEEP_PIN0_EN
+			| RKPM_SLEEP_PIN1_EN
 			)
 			(0)
 		>;
@@ -1374,7 +1823,6 @@
 		compatible = "rockchip,system-monitor";
 
 		rockchip,thermal-zone = "little-core-thermal";
-		rockchip,early-suspend-offline-cpus = "4-7";
 	};
 
 	thermal_zones: thermal-zones {
@@ -2025,16 +2473,40 @@
 		clock-names = "pdm_clk", "pdm_hclk", "pdm_clk_out";
 		dmas = <&dmac0 4>;
 		dma-names = "rx";
-		pinctrl-names = "default";
-		pinctrl-0 = <&pdm0m0_clk0
-			     &pdm0m0_clk1
-			     &pdm0m0_sdi0
+		pinctrl-names = "default", "idle", "clk";
+		pinctrl-0 = <&pdm0m0_sdi0
 			     &pdm0m0_sdi1
 			     &pdm0m0_sdi2
 			     &pdm0m0_sdi3>;
+		pinctrl-1 = <&pdm0m0_clk0_idle
+			     &pdm0m0_clk1_idle>;
+		pinctrl-2 = <&pdm0m0_clk0
+			     &pdm0m0_clk1>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "PDM0";
 		status = "disabled";
+	};
+
+	cci: cci@27500000 {
+		compatible = "arm,cci-500";
+		reg = <0x0 0x27500000 0x0 0x100000>;
+		ranges = <0x0 0x0 0x27500000 0x100000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		pmu@10000 {
+			compatible = "arm,cci-500-pmu,r0";
+			reg = <0x10000 0x80000>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SPI 271 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 272 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 273 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 274 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 275 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 276 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 277 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 278 IRQ_TYPE_LEVEL_HIGH>;
+		};
 	};
 
 	rknpu: npu@27700000 {
@@ -2066,9 +2538,25 @@
 	npu_opp_table: npu-opp-table {
 		compatible = "operating-points-v2";
 
-		nvmem-cells = <&npu_leakage>, <&npu_opp_info>;
-		nvmem-cell-names = "leakage", "opp-info";
+		nvmem-cells = <&npu_leakage>, <&npu_opp_info>,
+			      <&specification_serial_number>, <&test_version>;
+		nvmem-cell-names = "leakage", "opp-info",
+				   "specification_serial_number", "test_version";
+		rockchip,supported-hw;
 
+		rockchip,pvtm-hw = <0x06>;
+		rockchip,pvtm-voltage-sel-hw = <
+			0	739	0
+			740	759	1
+			760	779	2
+			780	799	3
+			800	819	4
+			820	839	5
+			840	859	6
+			860	879	7
+			880	899	8
+			900	9999	9
+		>;
 		rockchip,pvtm-voltage-sel = <
 			0	719	0
 			720	739	1
@@ -2108,28 +2596,43 @@
 		rockchip,temp-hysteresis = <5000>;
 		rockchip,low-temp = <15000>;
 		rockchip,low-temp-min-volt = <750000>;
+		rockchip,init-freq = <950000>;
 
 		opp-300000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <300000000>;
 			opp-microvolt = <725000 725000 875000>;
 		};
 		opp-400000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <400000000>;
 			opp-microvolt = <725000 725000 875000>;
 		};
+		/* The Max frequency of RK3576S NPU is 500MHz */
+		opp-s-500000000 {
+			opp-supported-hw = <0x08 0xffff>;
+			opp-hz = /bits/ 64 <500000000>;
+			opp-microvolt = <725000 725000 875000>;
+			opp-microvolt-L0 = <750000 750000 875000>;
+			opp-microvolt-L1 = <737500 737500 875000>;
+			opp-microvolt-L2 = <737500 737500 875000>;
+		};
 		opp-500000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <500000000>;
 			opp-microvolt = <725000 725000 875000>;
 			opp-microvolt-L0 = <737500 737500 875000>;
 			opp-microvolt-L1 = <737500 737500 875000>;
 		};
 		opp-600000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <600000000>;
 			opp-microvolt = <725000 725000 875000>;
 			opp-microvolt-L0 = <737500 737500 875000>;
 			opp-microvolt-L1 = <737500 737500 875000>;
 		};
 		opp-700000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <700000000>;
 			opp-microvolt = <725000 725000 875000>;
 			opp-microvolt-L0 = <775000 775000 875000>;
@@ -2141,6 +2644,7 @@
 			opp-microvolt-L6 = <725000 725000 875000>;
 		};
 		opp-800000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <800000000>;
 			opp-microvolt = <800000 800000 875000>;
 			opp-microvolt-L1 = <800000 800000 875000>;
@@ -2155,6 +2659,7 @@
 			opp-microvolt-L10 = <725000 725000 875000>;
 		};
 		opp-900000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <900000000>;
 			opp-microvolt = <850000 850000 875000>;
 			opp-microvolt-L1 = <850000 850000 875000>;
@@ -2169,6 +2674,7 @@
 			opp-microvolt-L10 = <737500 737500 875000>;
 		};
 		opp-950000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <950000000>;
 			opp-microvolt = <875000 875000 875000>;
 			opp-microvolt-L1 = <875000 875000 875000>;
@@ -2182,6 +2688,61 @@
 			opp-microvolt-L9 = <775000 775000 875000>;
 			opp-microvolt-L10 = <762500 762500 875000>;
 		};
+
+		/* RK3576J/M NPU OPPs */
+		opp-j-m-300000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <300000000>;
+			opp-microvolt = <750000 750000 875000>;
+		};
+		opp-j-m-400000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <400000000>;
+			opp-microvolt = <750000 750000 875000>;
+		};
+		opp-j-m-500000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <500000000>;
+			opp-microvolt = <750000 750000 875000>;
+		};
+		opp-j-m-600000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <600000000>;
+			opp-microvolt = <750000 750000 875000>;
+		};
+		opp-j-m-700000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <700000000>;
+			opp-microvolt = <750000 750000 875000>;
+			opp-microvolt-L0 = <787500 787500 875000>;
+			opp-microvolt-L1 = <775000 775000 875000>;
+			opp-microvolt-L2 = <762500 762500 875000>;
+		};
+		npu_opp_j_m_800000000: opp-j-m-800000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <800000000>;
+			opp-microvolt = <750000 750000 875000>;
+			opp-microvolt-L0 = <812500 812500 875000>;
+			opp-microvolt-L1 = <800000 800000 875000>;
+			opp-microvolt-L2 = <787500 787500 875000>;
+			opp-microvolt-L3 = <775000 775000 875000>;
+			opp-microvolt-L4 = <762500 762500 875000>;
+		};
+		npu_opp_j_m_850000000: opp-j-m-850000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <850000000>;
+			opp-microvolt = <837500 837500 875000>;
+			opp-microvolt-L1 = <825000 825000 875000>;
+			opp-microvolt-L2 = <812500 812500 875000>;
+			opp-microvolt-L3 = <800000 800000 875000>;
+			opp-microvolt-L4 = <787500 787500 875000>;
+			opp-microvolt-L5 = <775000 775000 875000>;
+			opp-microvolt-L6 = <762500 762500 875000>;
+			opp-microvolt-L7 = <750000 750000 875000>;
+			opp-microvolt-L8 = <750000 750000 875000>;
+			opp-microvolt-L9 = <750000 750000 875000>;
+		};
+
 	};
 
 	rknpu_mmu: iommu@27702000 {
@@ -2225,9 +2786,26 @@
 	gpu_opp_table: gpu-opp-table {
 		compatible = "operating-points-v2";
 
-		nvmem-cells = <&gpu_leakage>, <&gpu_opp_info>;
-		nvmem-cell-names = "leakage", "opp-info";
+		nvmem-cells = <&gpu_leakage>, <&gpu_opp_info>,
+			      <&specification_serial_number>, <&test_version>;
+		nvmem-cell-names = "leakage", "opp-info",
+				   "specification_serial_number", "test_version";
+		rockchip,supported-hw;
 
+		rockchip,pvtm-hw = <0x06>;
+		rockchip,pvtm-voltage-sel-hw = <
+			0	689	0
+			690	709	1
+			710	729	2
+			730	749	3
+			750	769	4
+			770	789	5
+			790	809	6
+			810	829	7
+			830	849	8
+			850	869	9
+			870	9999	10
+		>;
 		rockchip,pvtm-voltage-sel = <
 			0	704	0
 			705	724	1
@@ -2267,22 +2845,27 @@
 		rockchip,low-temp-min-volt = <750000>;
 
 		opp-300000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <300000000>;
 			opp-microvolt = <712500 712500 875000>;
 		};
 		opp-400000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <400000000>;
 			opp-microvolt = <712500 712500 875000>;
 		};
 		opp-500000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <500000000>;
 			opp-microvolt = <712500 712500 875000>;
 		};
 		opp-600000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <600000000>;
 			opp-microvolt = <712500 712500 875000>;
 		};
 		opp-700000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <700000000>;
 			opp-microvolt = <712500 712500 875000>;
 			opp-microvolt-L0 = <750000 750000 875000>;
@@ -2291,7 +2874,24 @@
 			opp-microvolt-L3 = <725000 725000 875000>;
 			opp-microvolt-L4 = <725000 725000 875000>;
 		};
+		/* The Max frequency of RK3576S GPU is 800MHz */
+		opp-s-800000000 {
+			opp-supported-hw = <0x08 0xffff>;
+			opp-hz = /bits/ 64 <800000000>;
+			opp-microvolt = <837500 837500 875000>;
+			opp-microvolt-L1 = <825000 825000 875000>;
+			opp-microvolt-L2 = <812500 812500 875000>;
+			opp-microvolt-L3 = <800000 800000 875000>;
+			opp-microvolt-L4 = <787500 787500 875000>;
+			opp-microvolt-L5 = <775000 775000 875000>;
+			opp-microvolt-L6 = <762500 762500 875000>;
+			opp-microvolt-L7 = <750000 750000 875000>;
+			opp-microvolt-L8 = <737500 737500 875000>;
+			opp-microvolt-L9 = <725000 725000 875000>;
+			opp-microvolt-L10 = <725000 725000 875000>;
+		};
 		opp-800000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <800000000>;
 			opp-microvolt = <812500 812500 875000>;
 			opp-microvolt-L1 = <812500 812500 875000>;
@@ -2306,6 +2906,7 @@
 			opp-microvolt-L10 = <725000 725000 875000>;
 		};
 		opp-900000000 {
+			opp-supported-hw = <0xf1 0xffff>;
 			opp-hz = /bits/ 64 <900000000>;
 			opp-microvolt = <875000 875000 875000>;
 			opp-microvolt-L1 = <875000 875000 875000>;
@@ -2318,6 +2919,50 @@
 			opp-microvolt-L8 = <787500 787500 875000>;
 			opp-microvolt-L9 = <775000 775000 875000>;
 			opp-microvolt-L10 = <762500 762500 875000>;
+		};
+
+		/* RK3576J/M GPU OPPs */
+		opp-j-m-300000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <300000000>;
+			opp-microvolt = <750000 750000 950000>;
+		};
+		opp-j-m-400000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <400000000>;
+			opp-microvolt = <750000 750000 950000>;
+		};
+		opp-j-m-500000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <500000000>;
+			opp-microvolt = <750000 750000 950000>;
+		};
+		opp-j-m-600000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <600000000>;
+			opp-microvolt = <750000 750000 950000>;
+		};
+		opp-j-m-700000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <700000000>;
+			opp-microvolt = <750000 750000 950000>;
+			opp-microvolt-L0 = <775000 775000 950000>;
+			opp-microvolt-L1 = <762500 762500 950000>;
+		};
+		gpu_opp_j_m_800000000: opp-j-m-800000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <800000000>;
+			opp-microvolt = <850000 850000 875000>;
+			opp-microvolt-L1 = <837500 837500 875000>;
+			opp-microvolt-L2 = <825000 825000 875000>;
+			opp-microvolt-L3 = <812500 812500 875000>;
+			opp-microvolt-L4 = <800000 800000 875000>;
+			opp-microvolt-L5 = <787500 787500 875000>;
+			opp-microvolt-L6 = <775000 775000 875000>;
+			opp-microvolt-L7 = <762500 762500 875000>;
+			opp-microvolt-L8 = <750000 750000 875000>;
+			opp-microvolt-L9 = <750000 750000 875000>;
+			opp-microvolt-L10 = <750000 750000 875000>;
 		};
 	};
 
@@ -2858,6 +3503,12 @@
 			      "dclk_src_vp0",
 			      "dclk_src_vp1",
 			      "dclk_src_vp2";
+		resets = <&cru SRST_D_VP0>,
+			 <&cru SRST_D_VP1>,
+			 <&cru SRST_D_VP2>;
+		reset-names = "dclk_vp0",
+			      "dclk_vp1",
+			      "dclk_vp2";
 		rockchip,aclk-normal-mode-rates = <500000000>;
 		rockchip,aclk-reset-mode-rates = <594000000>;
 		rockchip,aclk-advanced-mode-rates = <702000000>;
@@ -2998,8 +3649,9 @@
 	vop_opp_table: vop-opp-table {
 		compatible = "operating-points-v2";
 
-		nvmem-cells = <&log_leakage>;
-		nvmem-cell-names = "leakage";
+		nvmem-cells = <&log_leakage>, <&specification_serial_number>;
+		nvmem-cell-names = "leakage", "specification_serial_number";
+		rockchip,supported-hw;
 
 		rockchip,early-min-microvolt = <750000>; /* vdd_logic */
 
@@ -3015,22 +3667,42 @@
 			21	254	2
 		>;
 		opp-500000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <500000000>;
 			opp-microvolt = <725000 725000 800000>;
 			opp-microvolt-L1 = <712500 712500 800000>;
 			opp-microvolt-L2 = <712500 712500 800000>;
 		};
 		opp-594000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <594000000>;
 			opp-microvolt = <750000 750000 800000>;
 			opp-microvolt-L1 = <750000 750000 800000>;
 			opp-microvolt-L2 = <725000 725000 800000>;
 		};
 		opp-702000000 {
+			opp-supported-hw = <0xf9 0xffff>;
 			opp-hz = /bits/ 64 <702000000>;
 			opp-microvolt = <750000 750000 800000>;
 			opp-microvolt-L1 = <750000 750000 800000>;
 			opp-microvolt-L2 = <725000 725000 800000>;
+		};
+
+		/* RK3576J/M VOP OPPs */
+		opp-j-m-500000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <500000000>;
+			opp-microvolt = <750000 750000 800000>;
+		};
+		opp-j-m-594000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <594000000>;
+			opp-microvolt = <750000 750000 800000>;
+		};
+		opp-j-m-702000000 {
+			opp-supported-hw = <0x06 0xffff>;
+			opp-hz = /bits/ 64 <702000000>;
+			opp-microvolt = <750000 750000 800000>;
 		};
 	};
 
@@ -3044,6 +3716,7 @@
 		#iommu-cells = <0>;
 		rockchip,disable-device-link-resume;
 		rockchip,shootdown-entire;
+		rockchip,disable-first-mmu-reset;
 		status = "disabled";
 	};
 
@@ -3719,6 +4392,8 @@
 		compatible = "rockchip,rk3576-dfi";
 		reg = <0x00 0x2a000000 0x00 0x20000>;
 		rockchip,pmu_grf = <&pmu1_grf>;
+		clocks = <&cru PCLK_DDR_MON_CH0>, <&cru PCLK_DDR_MON_CH1>;
+		clock-names = "pclk_ddr_mon_ch0", "pclk_ddr_mon_ch1";
 		status = "disabled";
 	};
 
@@ -3760,7 +4435,7 @@
 		ranges = <0x00000800 0x0 0x20000000 0x0 0x20000000 0x0 0x00100000
 			  0x81000000 0x0 0x20100000 0x0 0x20100000 0x0 0x00100000
 			  0x82000000 0x0 0x20200000 0x0 0x20200000 0x0 0x00e00000
-			  0xc3000000 0x9 0x00000000 0x9 0x00000000 0x0 0x80000000>;
+			  0x83000000 0x9 0x00000000 0x9 0x00000000 0x0 0x80000000>;
 		reg = <0x0 0x2a200000 0x0 0x00010000>,
 		      <0x0 0x22000000 0x0 0x00400000>,
 		      <0x0 0x20000000 0x0 0x00100000>;
@@ -3804,7 +4479,7 @@
 				<0 0 0 2 &pcie1_intc 1>,
 				<0 0 0 3 &pcie1_intc 2>,
 				<0 0 0 4 &pcie1_intc 3>;
-		linux,pci-domain = <0>;
+		linux,pci-domain = <1>;
 		num-ib-windows = <8>;
 		num-viewport = <8>;
 		num-ob-windows = <2>;
@@ -3998,6 +4673,7 @@
 		#size-cells = <2>;
 		rockchip,grf = <&ioc_grf>;
 		interrupts = <GIC_SPI 360 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&power RK3576_PD_SDGMAC>;
 		resets = <&cru SRST_A_DSMC>, <&cru SRST_P_DSMC>;
 		reset-names = "dsmc", "apb";
 		clocks = <&cru CLK_DSMC_SYS>,
@@ -4040,6 +4716,7 @@
 
 		lb-slave {
 			dsmc_lb_slave0: lb-slave0 {
+				rockchip,mtr-timing = <1 0 0 0 0 0 2 2>;
 				status = "disabled";
 				dsmc_p0_region: region {
 					dsmc_p0_region0: region0 {
@@ -4077,6 +4754,7 @@
 				};
 			};
 			dsmc_lb_slave1: lb-slave1 {
+				rockchip,mtr-timing = <1 0 0 0 0 0 2 2>;
 				status = "disabled";
 				dsmc_p1_region: region {
 					dsmc_p1_region0: region0 {
@@ -4114,6 +4792,7 @@
 				};
 			};
 			dsmc_lb_slave2: lb-slave2 {
+				rockchip,mtr-timing = <1 0 0 0 0 0 2 2>;
 				status = "disabled";
 				dsmc_p2_region: region {
 					dsmc_p2_region0: region0 {
@@ -4151,6 +4830,7 @@
 				};
 			};
 			dsmc_lb_slave3: lb-slave3 {
+				rockchip,mtr-timing = <1 0 0 0 0 0 2 2>;
 				status = "disabled";
 				dsmc_p3_region: region {
 					dsmc_p3_region0: region0 {
@@ -4214,7 +4894,6 @@
 			 <&cru CLK_REF_UFS_CLKOUT>;
 		clock-names = "core", "pclk", "pclk_mphy",
 			      "ref_out";
-		freq-table-hz = <50000000 250000000>, <0 0>, <0 0>, <0 0>;
 		assigned-clocks = <&cru CLK_REF_OSC_MPHY>;
 		assigned-clock-parents = <&cru CLK_REF_MPHY_26M>;
 		interrupts = <GIC_SPI 361 IRQ_TYPE_LEVEL_HIGH>;
@@ -4234,6 +4913,7 @@
 			 <&cru ACLK_HSGPIO>, <&cru HCLK_HSGPIO>;
 		clock-names = "tx_clk_flexbus", "rx_clk_flexbus",
 			      "aclk_flexbus", "hclk_flexbus";
+		power-domains = <&power RK3576_PD_SDGMAC>;
 		rockchip,grf = <&ioc_grf>;
 		status = "disabled";
 
@@ -4266,6 +4946,13 @@
 			#size-cells = <0>;
 			status = "disabled";
 		};
+
+		flexbus_spi: spi {
+			compatible = "rockchip,flexbus-spi";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
 	};
 
 	sfc1: spi@2a300000 {
@@ -4274,6 +4961,8 @@
 		interrupts = <GIC_SPI 255 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&cru SCLK_FSPI1_X2>, <&cru HCLK_FSPI1>;
 		clock-names = "clk_sfc", "hclk_sfc";
+		power-domains = <&power RK3576_PD_SDGMAC>;
+		rockchip,max-dll = <0xFF>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
@@ -4341,6 +5030,7 @@
 		interrupts = <GIC_SPI 254 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&cru SCLK_FSPI_X2>, <&cru HCLK_FSPI>;
 		clock-names = "clk_sfc", "hclk_sfc";
+		rockchip,max-dll = <0xFF>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
@@ -4389,6 +5079,14 @@
 			reg = <0x05 0x1>;
 			bits = <3 3>;
 		};
+		test_version: test-version@7 {
+			reg = <0x7 0x1>;
+			bits = <0 4>;
+		};
+		specification_serial_number: specification-serial-number@8 {
+			reg = <0x08 0x1>;
+			bits = <0 5>;
+		};
 		otp_id: id@a {
 			reg = <0x0a 0x10>;
 		};
@@ -4407,6 +5105,41 @@
 		log_leakage: log-leakage@22 {
 			reg = <0x22 0x1>;
 		};
+		bigcore_tsadc_trim_l: bigcore-tsadc-trim-l@24 {
+			reg = <0x24 0x1>;
+		};
+		bigcore_tsadc_trim_h: bigcore-tsadc-trim-h@25 {
+			reg = <0x25 0x1>;
+			bits = <0 2>;
+		};
+		litcore_tsadc_trim_l: litcore-tsadc-trim-l@26 {
+			reg = <0x26 0x1>;
+		};
+		litcore_tsadc_trim_h: litcore-tsadc-trim-h@27 {
+			reg = <0x27 0x1>;
+			bits = <0 2>;
+		};
+		ddr_tsadc_trim_l: ddr-tsadc-trim-l@28 {
+			reg = <0x28 0x1>;
+		};
+		ddr_tsadc_trim_h: ddr-tsadc-trim-h@29 {
+			reg = <0x29 0x1>;
+			bits = <0 2>;
+		};
+		npu_tsadc_trim_l: npu-tsadc-trim-l@2a {
+			reg = <0x2a 0x1>;
+		};
+		npu_tsadc_trim_h: npu-tsadc-trim-h@2b {
+			reg = <0x2b 0x1>;
+			bits = <0 2>;
+		};
+		gpu_tsadc_trim_l: gpu-tsadc-trim-l@2c {
+			reg = <0x2c 0x1>;
+		};
+		gpu_tsadc_trim_h: gpu-tsadc-trim-h@2d {
+			reg = <0x2d 0x1>;
+			bits = <0 2>;
+		};
 		cpub_opp_info: cpub-opp-info@30 {
 			reg = <0x30 0x6>;
 		};
@@ -4421,6 +5154,13 @@
 		};
 		logic_opp_info: logic-opp-info@4e {
 			reg = <0x4e 0x6>;
+		};
+		soc_tsadc_trim_l: soc-tsadc-trim-l@64 {
+			reg = <0x64 0x1>;
+		};
+		soc_tsadc_trim_h: soc-tsadc-trim-h@65 {
+			reg = <0x65 0x1>;
+			bits = <0 2>;
 		};
 	};
 
@@ -4602,6 +5342,78 @@
 		status = "disabled";
 	};
 
+	asrc0: asrc@2a690000 {
+		compatible = "rockchip,rk3576-asrc";
+		reg = <0x0 0x2a690000 0x0 0x1000>;
+		interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru CLK_ASRC_4CH_0>, <&cru HCLK_ASRC_4CH_0>,
+			 <&cru LCLK_ASRC_SRC_0>, <&cru LCLK_ASRC_SRC_1>;
+		clock-names = "mclk", "hclk", "cru_src0", "cru_src1";
+		dmas = <&dmac2 17>, <&dmac2 18>;
+		dma-names = "rx", "tx";
+		power-domains = <&power RK3576_PD_AUDIO>;
+		rockchip,grf = <&sys_grf>;
+		resets = <&cru SRST_ASRC_4CH_0>, <&cru SRST_H_ASRC_4CH_0>;
+		reset-names = "m", "h";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "ASRC0";
+		status = "disabled";
+	};
+
+	asrc1: asrc@2a6a0000 {
+		compatible = "rockchip,rk3576-asrc";
+		reg = <0x0 0x2a6a0000 0x0 0x1000>;
+		interrupts = <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru CLK_ASRC_4CH_1>, <&cru HCLK_ASRC_4CH_1>,
+			 <&cru LCLK_ASRC_SRC_0>, <&cru LCLK_ASRC_SRC_1>;
+		clock-names = "mclk", "hclk", "cru_src0", "cru_src1";
+		dmas = <&dmac2 25>, <&dmac2 26>;
+		dma-names = "rx", "tx";
+		power-domains = <&power RK3576_PD_AUDIO>;
+		rockchip,grf = <&sys_grf>;
+		resets = <&cru SRST_ASRC_4CH_1>, <&cru SRST_H_ASRC_4CH_1>;
+		reset-names = "m", "h";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "ASRC1";
+		status = "disabled";
+	};
+
+	asrc2: asrc@2a6b0000 {
+		compatible = "rockchip,rk3576-asrc";
+		reg = <0x0 0x2a6b0000 0x0 0x1000>;
+		interrupts = <GIC_SPI 207 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru CLK_ASRC_2CH_0>, <&cru HCLK_ASRC_2CH_0>,
+			 <&cru LCLK_ASRC_SRC_0>, <&cru LCLK_ASRC_SRC_1>;
+		clock-names = "mclk", "hclk", "cru_src0", "cru_src1";
+		dmas = <&dmac0 27>, <&dmac0 28>;
+		dma-names = "rx", "tx";
+		power-domains = <&power RK3576_PD_AUDIO>;
+		rockchip,grf = <&sys_grf>;
+		resets = <&cru SRST_ASRC_2CH_0>, <&cru SRST_H_ASRC_2CH_0>;
+		reset-names = "m", "h";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "ASRC2";
+		status = "disabled";
+	};
+
+	asrc3: asrc@2a6c0000 {
+		compatible = "rockchip,rk3576-asrc";
+		reg = <0x0 0x2a6c0000 0x0 0x1000>;
+		interrupts = <GIC_SPI 208 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru CLK_ASRC_2CH_1>, <&cru HCLK_ASRC_2CH_1>,
+			 <&cru LCLK_ASRC_SRC_0>, <&cru LCLK_ASRC_SRC_1>;
+		clock-names = "mclk", "hclk", "cru_src0", "cru_src1";
+		dmas = <&dmac1 27>, <&dmac1 28>;
+		dma-names = "rx", "tx";
+		power-domains = <&power RK3576_PD_AUDIO>;
+		rockchip,grf = <&sys_grf>;
+		resets = <&cru SRST_ASRC_2CH_1>, <&cru SRST_H_ASRC_2CH_1>;
+		reset-names = "m", "h";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "ASRC3";
+		status = "disabled";
+	};
+
 	acdcdig_dsm: acdcdig-dsm@2a6d0000 {
 		compatible = "rockchip,rk3576-dsm";
 		reg = <0x0 0x2a6d0000 0x0 0x1000>;
@@ -4630,13 +5442,15 @@
 		assigned-clock-parents = <&cru CLK_AUDIO_INT_2>;
 		dmas = <&dmac1 4>;
 		dma-names = "rx";
-		pinctrl-names = "default";
-		pinctrl-0 = <&pdm1m0_clk0
-			     &pdm1m0_clk1
-			     &pdm1m0_sdi0
+		pinctrl-names = "default", "idle", "clk";
+		pinctrl-0 = <&pdm1m0_sdi0
 			     &pdm1m0_sdi1
 			     &pdm1m0_sdi2
 			     &pdm1m0_sdi3>;
+		pinctrl-1 = <&pdm1m0_clk0_idle
+			     &pdm1m0_clk1_idle>;
+		pinctrl-2 = <&pdm1m0_clk0
+			     &pdm1m0_clk1>;
 		power-domains = <&power RK3576_PD_AUDIO>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "PDM1";
@@ -4708,6 +5522,8 @@
 		clock-names = "hclk", "i3c";
 		dmas = <&dmac0 22>, <&dmac0 23>;
 		dma-names = "rx", "tx";
+		resets = <&cru SRST_I3C0>, <&cru SRST_H_I3C0>;
+		reset-names = "i3c", "ahb";
 		pinctrl-names = "default";
 		pinctrl-0 = <&i3c0m0_xfer &i3c0_sdam0_pu>;
 		status = "disabled";
@@ -4723,34 +5539,32 @@
 		clock-names = "hclk", "i3c";
 		dmas = <&dmac1 22>, <&dmac1 23>;
 		dma-names = "rx", "tx";
+		resets = <&cru SRST_I3C1>, <&cru SRST_H_I3C1>;
+		reset-names = "i3c", "ahb";
 		pinctrl-names = "default";
 		pinctrl-0 = <&i3c1m0_xfer &i3c1_sdam0_pu>;
 		status = "disabled";
 	};
 
 	can0: can@2ac00000 {
-		compatible = "rockchip,rk3576-canfd";
+		compatible = "rockchip,rk3576-can";
 		reg = <0x0 0x2ac00000 0x0 0x1000>;
 		interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&cru CLK_CAN0>, <&cru HCLK_CAN0>;
 		clock-names = "baudclk", "apb_pclk";
 		resets = <&cru SRST_CAN0>, <&cru SRST_H_CAN0>;
 		reset-names = "can", "can-apb";
-		dmas = <&dmac0 20>;
-		dma-names = "rx";
 		status = "disabled";
 	};
 
 	can1: can@2ac10000 {
-		compatible = "rockchip,rk3576-canfd";
+		compatible = "rockchip,rk3576-can";
 		reg = <0x0 0x2ac10000 0x0 0x1000>;
 		interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&cru CLK_CAN1>, <&cru HCLK_CAN1>;
 		clock-names = "baudclk", "apb_pclk";
 		resets = <&cru SRST_CAN1>, <&cru SRST_H_CAN1>;
 		reset-names = "can", "can-apb";
-		dmas = <&dmac1 21>;
-		dma-names = "rx";
 		status = "disabled";
 	};
 
@@ -5116,8 +5930,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_ch0>;
-		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>, <&cru CLK_OSC_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -5128,8 +5942,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_ch1>;
-		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>, <&cru CLK_OSC_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -5140,8 +5954,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_ch2>;
-		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>, <&cru CLK_OSC_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -5152,8 +5966,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_ch3>;
-		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>, <&cru CLK_OSC_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -5164,8 +5978,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_ch4>;
-		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>, <&cru CLK_OSC_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -5176,8 +5990,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_ch5>;
-		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1>, <&cru PCLK_PWM1>, <&cru CLK_OSC_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -5443,7 +6257,40 @@
 		rockchip,hw-tshut-temp = <120000>;
 		rockchip,hw-tshut-mode = <0>; /* tshut mode 0:CRU 1:GPIO */
 		rockchip,hw-tshut-polarity = <0>; /* tshut polarity 0:LOW 1:HIGH */
+		#address-cells = <1>;
+		#size-cells = <0>;
 		status = "disabled";
+
+		tsadc@0 {
+			reg = <0>;
+			nvmem-cells = <&soc_tsadc_trim_l>, <&soc_tsadc_trim_h>;
+			nvmem-cell-names = "trim_l", "trim_h";
+		};
+		tsadc@1 {
+			reg = <1>;
+			nvmem-cells = <&bigcore_tsadc_trim_l>, <&bigcore_tsadc_trim_h>;
+			nvmem-cell-names = "trim_l", "trim_h";
+		};
+		tsadc@2 {
+			reg = <2>;
+			nvmem-cells = <&litcore_tsadc_trim_l>, <&litcore_tsadc_trim_h>;
+			nvmem-cell-names = "trim_l", "trim_h";
+		};
+		tsadc@3 {
+			reg = <3>;
+			nvmem-cells = <&ddr_tsadc_trim_l>, <&ddr_tsadc_trim_h>;
+			nvmem-cell-names = "trim_l", "trim_h";
+		};
+		tsadc@4 {
+			reg = <4>;
+			nvmem-cells = <&npu_tsadc_trim_l>, <&npu_tsadc_trim_h>;
+			nvmem-cell-names = "trim_l", "trim_h";
+		};
+		tsadc@5 {
+			reg = <5>;
+			nvmem-cells = <&gpu_tsadc_trim_l>, <&gpu_tsadc_trim_h>;
+			nvmem-cell-names = "trim_l", "trim_h";
+		};
 	};
 
 	i2c9: i2c@2ae80000 {
@@ -5653,7 +6500,10 @@
 		gpio0: gpio@27320000 {
 			compatible = "rockchip,gpio-bank";
 			reg = <0x0 0x27320000 0x0 0x200>;
-			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 154 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 155 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 156 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&cru PCLK_GPIO0>, <&cru DBCLK_GPIO0>;
 
 			gpio-controller;
@@ -5666,7 +6516,10 @@
 		gpio1: gpio@2ae10000 {
 			compatible = "rockchip,gpio-bank";
 			reg = <0x0 0x2ae10000 0x0 0x200>;
-			interrupts = <GIC_SPI 157 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 157 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 158 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 159 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 160 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&cru PCLK_GPIO1>, <&cru DBCLK_GPIO1>;
 
 			gpio-controller;
@@ -5679,7 +6532,10 @@
 		gpio2: gpio@2ae20000 {
 			compatible = "rockchip,gpio-bank";
 			reg = <0x0 0x2ae20000 0x0 0x200>;
-			interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 162 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&cru PCLK_GPIO2>, <&cru DBCLK_GPIO2>;
 
 			gpio-controller;
@@ -5692,7 +6548,10 @@
 		gpio3: gpio@2ae30000 {
 			compatible = "rockchip,gpio-bank";
 			reg = <0x0 0x2ae30000 0x0 0x200>;
-			interrupts = <GIC_SPI 165 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 165 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 166 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 167 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 168 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&cru PCLK_GPIO3>, <&cru DBCLK_GPIO3>;
 
 			gpio-controller;
@@ -5705,7 +6564,10 @@
 		gpio4: gpio@2ae40000 {
 			compatible = "rockchip,gpio-bank";
 			reg = <0x0 0x2ae40000 0x0 0x200>;
-			interrupts = <GIC_SPI 169 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 169 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 170 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 171 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 172 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&cru PCLK_GPIO4>, <&cru DBCLK_GPIO4>;
 
 			gpio-controller;

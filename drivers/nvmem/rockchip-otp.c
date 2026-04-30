@@ -2,13 +2,14 @@
 /*
  * Rockchip OTP Driver
  *
- * Copyright (c) 2018 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2018 Rockchip Electronics Co., Ltd.
  * Author: Finley Xiao <finley.xiao@rock-chips.com>
  */
 
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/hwspinlock.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -25,6 +26,7 @@
 #define OTPC_SBPI_CMD_VALID_PRE		0x0024
 #define OTPC_SBPI_CS_VALID_PRE		0x0028
 #define OTPC_SBPI_STATUS		0x002C
+#define OTPC_LOCK_CTRL			0x0050
 #define OTPC_USER_CTRL			0x0100
 #define OTPC_USER_ADDR			0x0104
 #define OTPC_USER_ENABLE		0x0108
@@ -59,6 +61,8 @@
 #define OTPC_USE_USER_MASK		GENMASK(16, 16)
 #define OTPC_USER_FSM_ENABLE		BIT(0)
 #define OTPC_USER_FSM_ENABLE_MASK	GENMASK(16, 16)
+#define OTPC_LOCK			BIT(0)
+#define OTPC_LOCK_MASK			GENMASK(16, 16)
 #define OTPC_SBPI_DONE			BIT(1)
 #define OTPC_USER_DONE			BIT(2)
 
@@ -149,6 +153,9 @@
 /* each bit mask 32 bits in OTP NVM */
 #define ROCKCHIP_OTP_WP_MASK_NBITS	64
 
+/* Timeout (ms) for the trylock of hardware spinlocks */
+#define ROCKCHIP_OTP_HWLOCK_TIMEOUT    5000
+
 static unsigned int rockchip_otp_wr_magic;
 module_param(rockchip_otp_wr_magic, uint, 0644);
 MODULE_PARM_DESC(rockchip_otp_wr_magic, "magic for enable otp write func.");
@@ -164,6 +171,7 @@ struct rockchip_otp {
 	struct nvmem_config *config;
 	const struct rockchip_data *data;
 	struct mutex mutex;
+	struct hwspinlock *hwlock;
 	DECLARE_BITMAP(wp_mask, ROCKCHIP_OTP_WP_MASK_NBITS);
 };
 
@@ -456,12 +464,6 @@ static int rk3568_otp_read(void *context, unsigned int offset, void *val,
 		goto out;
 	}
 
-	ret = rockchip_otp_reset(otp);
-	if (ret) {
-		dev_err(otp->dev, "failed to reset otp phy\n");
-		goto disable_clks;
-	}
-
 	ret = px30_otp_ecc_enable(otp, true);
 	if (ret < 0) {
 		dev_err(otp->dev, "rockchip_otp_ecc_enable err\n");
@@ -471,6 +473,7 @@ static int rk3568_otp_read(void *context, unsigned int offset, void *val,
 	writel(OTPC_USE_USER | OTPC_USE_USER_MASK, otp->base + OTPC_USER_CTRL);
 	udelay(5);
 	while (addr_len--) {
+		writel(OTPC_LOCK | OTPC_LOCK_MASK, otp->base + OTPC_LOCK_CTRL);
 		writel(addr_start++ | OTPC_USER_ADDR_MASK,
 		       otp->base + OTPC_USER_ADDR);
 		writel(OTPC_USER_FSM_ENABLE | OTPC_USER_FSM_ENABLE_MASK,
@@ -489,11 +492,14 @@ static int rk3568_otp_read(void *context, unsigned int offset, void *val,
 		out_value = readl(otp->base + OTPC_USER_Q);
 		memcpy(&buf[i], &out_value, RK3568_NBYTES);
 		i += RK3568_NBYTES;
+		writel(OTPC_LOCK_MASK, otp->base + OTPC_LOCK_CTRL);
 	}
 
 	memcpy(val, buf + addr_offset, bytes);
 
 read_end:
+	if (ret)
+		writel(OTPC_LOCK_MASK, otp->base + OTPC_LOCK_CTRL);
 	writel(0x0 | OTPC_USE_USER_MASK, otp->base + OTPC_USER_CTRL);
 disable_clks:
 	clk_bulk_disable_unprepare(otp->num_clks, otp->clks);
@@ -705,16 +711,41 @@ static int rv1126_otp_oem_write(void *context, unsigned int offset, void *val,
 	return ret;
 }
 
+static int rockchip_otp_lock(struct rockchip_otp *otp)
+{
+	mutex_lock(&otp->mutex);
+
+	if (otp->hwlock) {
+		if (hwspin_lock_timeout_raw(otp->hwlock, ROCKCHIP_OTP_HWLOCK_TIMEOUT)) {
+			dev_err(otp->dev, "timeout get the hwspinlock\n");
+			mutex_unlock(&otp->mutex);
+			return -ETIMEDOUT;
+		}
+	}
+
+	return 0;
+}
+
+static void rockchip_otp_unlock(struct rockchip_otp *otp)
+{
+	if (otp->hwlock)
+		hwspin_unlock_raw(otp->hwlock);
+
+	mutex_unlock(&otp->mutex);
+}
+
 static int rockchip_otp_read(void *context, unsigned int offset, void *val,
 			     size_t bytes)
 {
 	struct rockchip_otp *otp = context;
 	int ret = -EINVAL;
 
-	mutex_lock(&otp->mutex);
+	ret = rockchip_otp_lock(otp);
+	if (ret)
+		return ret;
 	if (otp->data && otp->data->reg_read)
 		ret = otp->data->reg_read(context, offset, val, bytes);
-	mutex_unlock(&otp->mutex);
+	rockchip_otp_unlock(otp);
 
 	return ret;
 }
@@ -725,13 +756,15 @@ static int rockchip_otp_write(void *context, unsigned int offset, void *val,
 	struct rockchip_otp *otp = context;
 	int ret = -EINVAL;
 
-	mutex_lock(&otp->mutex);
+	ret = rockchip_otp_lock(otp);
+	if (ret)
+		return ret;
 	if (rockchip_otp_wr_magic == ROCKCHIP_OTP_WR_MAGIC &&
 	    otp->data && otp->data->reg_write) {
 		ret = otp->data->reg_write(context, offset, val, bytes);
 		rockchip_otp_wr_magic = 0;
 	}
-	mutex_unlock(&otp->mutex);
+	rockchip_otp_unlock(otp);
 
 	return ret;
 }
@@ -768,6 +801,13 @@ static const char * const rk3528_otp_clocks[] = {
 	"usr", "sbpi", "apb",
 };
 
+static const struct rockchip_data rk3506_data = {
+	.size = 0x78,
+	.clocks = rk3528_otp_clocks,
+	.num_clks = ARRAY_SIZE(rk3528_otp_clocks),
+	.reg_read = rk3568_otp_read,
+};
+
 static const struct rockchip_data rk3528_data = {
 	.size = 0x80,
 	.clocks = rk3528_otp_clocks,
@@ -775,19 +815,15 @@ static const struct rockchip_data rk3528_data = {
 	.reg_read = rk3568_otp_read,
 };
 
-static const char * const rk3562_otp_clocks[] = {
-	"usr", "sbpi", "apb", "arb", "phy",
+static const char * const rk3568_otp_clocks[] = {
+	"usr", "sbpi", "apb", "phy",
 };
 
 static const struct rockchip_data rk3562_data = {
 	.size = 0x80,
-	.clocks = rk3562_otp_clocks,
-	.num_clks = ARRAY_SIZE(rk3562_otp_clocks),
+	.clocks = rk3568_otp_clocks,
+	.num_clks = ARRAY_SIZE(rk3568_otp_clocks),
 	.reg_read = rk3568_otp_read,
-};
-
-static const char * const rk3568_otp_clocks[] = {
-	"usr", "sbpi", "apb", "phy",
 };
 
 static const struct rockchip_data rk3568_data = {
@@ -810,7 +846,7 @@ static const struct rockchip_data rk3576_data = {
 };
 
 static const char * const rk3588_otp_clocks[] = {
-	"otpc", "apb", "arb", "phy",
+	"otpc", "apb", "phy",
 };
 
 static const struct rockchip_data rk3588_data = {
@@ -821,14 +857,10 @@ static const struct rockchip_data rk3588_data = {
 	.reg_read = rk3588_otp_read,
 };
 
-static const char * const rv1106_otp_clocks[] = {
-	"usr", "sbpi", "apb", "phy", "arb", "pmc",
-};
-
 static const struct rockchip_data rv1106_data = {
 	.size = 0x80,
-	.clocks = rv1106_otp_clocks,
-	.num_clks = ARRAY_SIZE(rv1106_otp_clocks),
+	.clocks = rk3568_otp_clocks,
+	.num_clks = ARRAY_SIZE(rk3568_otp_clocks),
 	.reg_read = rk3568_otp_read,
 };
 
@@ -843,6 +875,13 @@ static const struct rockchip_data rv1126_data = {
 	.init = rv1126_otp_init,
 	.reg_read = rv1126_otp_read,
 	.reg_write = rv1126_otp_oem_write,
+};
+
+static const struct rockchip_data rv1126b_data = {
+	.size = 0x90,
+	.clocks = rk3568_otp_clocks,
+	.num_clks = ARRAY_SIZE(rk3568_otp_clocks),
+	.reg_read = rk3568_otp_read,
 };
 
 static const struct of_device_id rockchip_otp_match[] = {
@@ -864,6 +903,12 @@ static const struct of_device_id rockchip_otp_match[] = {
 	{
 		.compatible = "rockchip,rk3308bs-otp",
 		.data = (void *)&px30s_data,
+	},
+#endif
+#ifdef CONFIG_CPU_RK3506
+	{
+		.compatible = "rockchip,rk3506-otp",
+		.data = (void *)&rk3506_data,
 	},
 #endif
 #ifdef CONFIG_CPU_RK3528
@@ -908,6 +953,12 @@ static const struct of_device_id rockchip_otp_match[] = {
 		.data = (void *)&rv1126_data,
 	},
 #endif
+#ifdef CONFIG_CPU_RV1126B
+	{
+		.compatible = "rockchip,rv1126b-otp",
+		.data = (void *)&rv1126b_data,
+	},
+#endif
 	{ /* sentinel */ },
 };
 MODULE_DEVICE_TABLE(of, rockchip_otp_match);
@@ -939,6 +990,10 @@ static int rockchip_otp_probe(struct platform_device *pdev)
 	otp->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(otp->base))
 		return PTR_ERR(otp->base);
+
+	ret = of_hwspin_lock_get_id(dev->of_node, 0);
+	if (ret >= 0)
+		otp->hwlock = devm_hwspin_lock_request_specific(dev, ret);
 
 	otp->num_clks = data->num_clks;
 	otp->clks = devm_kcalloc(dev, otp->num_clks,

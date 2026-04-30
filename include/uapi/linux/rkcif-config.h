@@ -77,6 +77,15 @@
 #define RKCIF_CMD_GET_CONNECT_ID \
 	_IOWR('V', BASE_VIDIOC_PRIVATE + 19, int)
 
+#define RKCIF_CMD_SET_SENSOR_FLIP_START \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 20, int)
+
+#define RKCIF_CMD_SET_SENSOR_FLIP_END \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 21, int)
+
+#define RKCIF_CMD_SUPPORT_GET_EXP \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 22, int)
+
 /* cif memory mode
  * 0: raw12/raw10/raw8 8bit memory compact
  * 1: raw12/raw10 16bit memory one pixel
@@ -120,6 +129,12 @@ struct rkcif_csi_info {
 	int dphy_vendor[RKCIF_MAX_CSI_NUM];
 };
 
+/*
+ * function: to quick start or stop stream
+ * on(input): to start or stop stream
+ * frame_num(output): for aiq to record frame number after stop stream
+ * resume_mode(input): set resume_mode to driver for AOV, set -1 for other case
+ */
 struct rkcif_quick_stream_param {
 	int on;
 	__u32 frame_num;

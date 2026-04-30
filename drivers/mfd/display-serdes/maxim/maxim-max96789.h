@@ -2,7 +2,7 @@
 /*
  * maxim-max96789.h -- register define for max96789 chip
  *
- * Copyright (c) 2023-2028 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2023-2028 Rockchip Electronics Co., Ltd.
  *
  * Author:
  *
@@ -71,6 +71,10 @@
 /* 0013h */
 #define LINK_MODE		GENMASK(5, 4)
 #define	LOCKED			BIT(3)
+
+/* 001fh */
+#define	LINKA_LOCKED	BIT(3)
+#define	LINKB_LOCKED	BIT(4)
 
 /* 0026h */
 #define LF_1			GENMASK(6, 4)

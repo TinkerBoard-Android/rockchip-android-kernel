@@ -27,6 +27,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
@@ -100,7 +101,7 @@ static bool analogix_dp_bandwidth_ok(struct analogix_dp_device *dp,
 	if (dp->plat_data->skip_connector)
 		return true;
 
-	req_bw = mode->crtc_clock * bpp / 8;
+	req_bw = mode->clock * bpp / 8;
 	max_bw = lanes * rate;
 	if (req_bw > max_bw)
 		return false;
@@ -178,7 +179,7 @@ static int analogix_dp_detect_hpd(struct analogix_dp_device *dp)
 		analogix_dp_force_hpd(dp);
 
 	if (analogix_dp_get_plug_in_status(dp) != 0) {
-		dev_err(dp->dev, "failed to get hpd plug in status\n");
+		dev_dbg(dp->dev, "hpd status is detected as disconnected\n");
 		return -EINVAL;
 	}
 
@@ -190,7 +191,7 @@ static bool analogix_dp_detect_sink_psr(struct analogix_dp_device *dp)
 	unsigned char psr_version;
 	int ret;
 
-	if (!device_property_read_bool(dp->dev, "support-psr"))
+	if (dp->plat_data->disable_psr)
 		return 0;
 
 	ret = drm_dp_dpcd_readb(&dp->aux, DP_PSR_SUPPORT, &psr_version);
@@ -271,53 +272,43 @@ analogix_dp_enable_rx_to_enhanced_mode(struct analogix_dp_device *dp,
 	return ret < 0 ? ret : 0;
 }
 
-static int analogix_dp_is_enhanced_mode_available(struct analogix_dp_device *dp,
-						  u8 *enhanced_mode_support)
-{
-	u8 data;
-	int ret;
-
-	ret = drm_dp_dpcd_readb(&dp->aux, DP_MAX_LANE_COUNT, &data);
-	if (ret != 1) {
-		*enhanced_mode_support = 0;
-		return ret;
-	}
-
-	*enhanced_mode_support = DPCD_ENHANCED_FRAME_CAP(data);
-
-	return 0;
-}
-
 static int analogix_dp_set_enhanced_mode(struct analogix_dp_device *dp)
 {
+	bool enhanced_frame_en;
 	u8 data;
 	int ret;
 
-	ret = analogix_dp_is_enhanced_mode_available(dp, &data);
+	enhanced_frame_en = drm_dp_enhanced_frame_cap(dp->dpcd);
+
+	ret = analogix_dp_enable_rx_to_enhanced_mode(dp, enhanced_frame_en);
 	if (ret < 0)
 		return ret;
 
-	ret = analogix_dp_enable_rx_to_enhanced_mode(dp, data);
-	if (ret < 0)
-		return ret;
-
-	if (!data) {
+	if (!enhanced_frame_en) {
 		/*
+		 * As the Table 3-4 in eDP v1.2 spec:
+		 * DPCD 0000Dh:
+		 * Bit 1 = FRAMING_CHANGE_CAPABLE
 		 * A setting of 1 indicates that this is an eDP device that
 		 * uses only Enhanced Framing, independently of the setting by
 		 * the source of ENHANCED_FRAME_EN
+		 *
+		 * And as the Table 3-3 in eDP v1.4 spec:
+		 * DPCD 0000Dh:
+		 * Bit 1 = RESERVED for eDP
+		 * New to eDP v1.4.(Read all 0s)
 		 */
 		ret = drm_dp_dpcd_readb(&dp->aux, DP_EDP_CONFIGURATION_CAP,
 					&data);
 		if (ret < 0)
 			return ret;
 
-		data = !!(data & DP_FRAMING_CHANGE_CAP);
+		enhanced_frame_en = !!(data & DP_FRAMING_CHANGE_CAP);
 	}
 
-	analogix_dp_enable_enhanced_mode(dp, data);
+	analogix_dp_enable_enhanced_mode(dp, enhanced_frame_en);
 
-	dp->link_train.enhanced_framing = data;
+	dp->link_train.enhanced_framing = enhanced_frame_en;
 
 	return 0;
 }
@@ -349,6 +340,43 @@ static bool analogix_dp_get_vrr_capable(struct analogix_dp_device *dp)
 		return false;
 
 	return true;
+}
+
+static int analogix_dp_enable_sink_to_assr_mode(struct analogix_dp_device *dp, bool enable)
+{
+	u8 data;
+	int ret;
+
+	ret = drm_dp_dpcd_readb(&dp->aux, DP_EDP_CONFIGURATION_SET, &data);
+	if (ret != 1)
+		return ret;
+
+	if (enable)
+		ret = drm_dp_dpcd_writeb(&dp->aux, DP_EDP_CONFIGURATION_SET,
+					 data | DP_ALTERNATE_SCRAMBLER_RESET_ENABLE);
+	else
+		ret = drm_dp_dpcd_writeb(&dp->aux, DP_EDP_CONFIGURATION_SET,
+					 data & ~DP_ALTERNATE_SCRAMBLER_RESET_ENABLE);
+
+	return ret < 0 ? ret : 0;
+}
+
+static int analogix_dp_set_assr_mode(struct analogix_dp_device *dp)
+{
+	bool assr_en;
+	int ret;
+
+	assr_en = drm_dp_alternate_scrambler_reset_cap(dp->dpcd);
+
+	ret = analogix_dp_enable_sink_to_assr_mode(dp, assr_en);
+	if (ret < 0)
+		return ret;
+
+	analogix_dp_enable_assr_mode(dp, assr_en);
+
+	dp->link_train.assr = assr_en;
+
+	return 0;
 }
 
 static int analogix_dp_link_start(struct analogix_dp_device *dp)
@@ -390,6 +418,13 @@ static int analogix_dp_link_start(struct analogix_dp_device *dp)
 	if (retval < 0)
 		return retval;
 
+	/* set ASSR if available */
+	retval = analogix_dp_set_assr_mode(dp);
+	if (retval < 0) {
+		dev_err(dp->dev, "failed to set assr mode\n");
+		return retval;
+	}
+
 	/* set enhanced mode if available */
 	retval = analogix_dp_set_enhanced_mode(dp);
 	if (retval < 0) {
@@ -414,11 +449,7 @@ static int analogix_dp_link_start(struct analogix_dp_device *dp)
 	if (retval < 0)
 		return retval;
 
-	for (lane = 0; lane < lane_count; lane++)
-		buf[lane] = DP_TRAIN_PRE_EMPH_LEVEL_0 |
-			    DP_TRAIN_VOLTAGE_SWING_LEVEL_0;
-
-	retval = drm_dp_dpcd_write(&dp->aux, DP_TRAINING_LANE0_SET, buf,
+	retval = drm_dp_dpcd_write(&dp->aux, DP_TRAINING_LANE0_SET, dp->link_train.training_lane,
 				   lane_count);
 	if (retval < 0)
 		return retval;
@@ -748,7 +779,7 @@ static int analogix_dp_select_rx_bandwidth(struct analogix_dp_device *dp)
 		 * Select the smaller one between rx DP_MAX_LINK_RATE
 		 * and the max link rate supported by the platform.
 		 */
-		dp->link_train.link_rate = min_t(u32, dp->link_train.link_rate,
+		dp->link_train.link_rate = min_t(u32, dp->link_train.max_link_rate,
 						 dp->video_info.max_link_rate);
 	if (!dp->link_train.link_rate)
 		return -EINVAL;
@@ -784,37 +815,66 @@ static int analogix_dp_init_link_rate_table(struct analogix_dp_device *dp)
 static int analogix_dp_get_max_rx_bandwidth(struct analogix_dp_device *dp,
 					    u8 *bandwidth)
 {
+	u32 max_link_rate;
 	u8 data;
 	int ret;
 
-	ret = drm_dp_dpcd_readb(&dp->aux, DP_EDP_DPCD_REV, &data);
-	if (ret == 1 && data >= DP_EDP_14) {
-		u32 max_link_rate;
+	/*
+	 * For DP rev.1.1, Maximum link rate of Main Link lanes
+	 * 0x06 = 1.62 Gbps, 0x0a = 2.7 Gbps
+	 * For DP rev.1.2, Maximum link rate of Main Link lanes
+	 * 0x06 = 1.62 Gbps, 0x0a = 2.7 Gbps, 0x14 = 5.4Gbps
+	 */
+	ret = drm_dp_dpcd_readb(&dp->aux, DP_MAX_LINK_RATE, &data);
+	if (ret < 0)
+		return ret;
 
-		/* As the Table 4-23 in eDP 1.4 spec, the link rate table is required */
-		if (!dp->nr_link_rate_table) {
-			dev_info(dp->dev, "eDP version: 0x%02x supports link rate table\n", data);
+	*bandwidth = data;
 
-			ret = analogix_dp_init_link_rate_table(dp);
-			if (ret) {
-				dev_err(dp->dev, "failed to read link rate table: %d\n", ret);
-				return ret;
+	/*
+	 * As the Table 4-24 in eDP 1.4 spec, the Sink device can only support
+	 * Main-Link rate selection via SUPPORTED_LINK_RATES when the value of
+	 * DPCD MAX_LINK_RATE is 00h. If MAX_LINK_RATE and SUPPORTED_LINK_RATES
+	 * are both non-zero, the Sink device can support both methods.
+	 *
+	 * In practice, if MAX_LINK_RATE is not 00h and SUPPORTED_LINK_RATES
+	 * contains non-zero values, sometimes the sink device can only support
+	 * to set link rate via LINK_BW_SET. In such case, there will be errors
+	 * if set the link rate read from SUPPORTED_LINK_RATES to LINK_RATE_SET.
+	 *
+	 * The panel vendor may explain this is to ensure the same Sink firmware
+	 * remains compatible across different versions of the eDP spec. Or the
+	 * Main-Link rate selection method has not been fully verified.
+	 *
+	 * In order to avoid these unexpected cases, MAX_LINK_RATE/LINK_BW_SET
+	 * method will be selected first if MAX_LINK_RATE is non-zero for eDP
+	 * panels that support 1.4 or higher.
+	 */
+	if (*bandwidth == 0) {
+		ret = drm_dp_dpcd_readb(&dp->aux, DP_EDP_DPCD_REV, &data);
+		if (ret == 1 && data >= DP_EDP_14) {
+			/*
+			 * As the Table 4-23 in eDP 1.4 spec, the link rate table is required
+			 * for eDP 1.4 Sink devices.
+			 */
+			if (!dp->nr_link_rate_table) {
+				dev_info(dp->dev, "eDP version: 0x%02x supports link rate table\n",
+					 data);
+
+				ret = analogix_dp_init_link_rate_table(dp);
+				if (ret) {
+					dev_err(dp->dev, "failed to read link rate table: %d\n",
+						ret);
+					return ret;
+				}
 			}
+			max_link_rate = dp->link_rate_table[dp->nr_link_rate_table - 1];
+			*bandwidth = drm_dp_link_rate_to_bw_code(max_link_rate);
+		} else {
+			dev_err(dp->dev, "eDP version: 0x%02x MAX_LINK_RATE should be non-zero\n",
+				data);
+			return -EINVAL;
 		}
-		max_link_rate = dp->link_rate_table[dp->nr_link_rate_table - 1];
-		*bandwidth = drm_dp_link_rate_to_bw_code(max_link_rate);
-	} else {
-		/*
-		 * For DP rev.1.1, Maximum link rate of Main Link lanes
-		 * 0x06 = 1.62 Gbps, 0x0a = 2.7 Gbps
-		 * For DP rev.1.2, Maximum link rate of Main Link lanes
-		 * 0x06 = 1.62 Gbps, 0x0a = 2.7 Gbps, 0x14 = 5.4Gbps
-		 */
-		ret = drm_dp_dpcd_readb(&dp->aux, DP_MAX_LINK_RATE, &data);
-		if (ret < 0)
-			return ret;
-
-		*bandwidth = data;
 	}
 
 	return 0;
@@ -854,7 +914,7 @@ static int analogix_dp_full_link_train(struct analogix_dp_device *dp,
 	analogix_dp_reset_macro(dp);
 
 	/* Setup TX lane count */
-	dp->link_train.lane_count = min_t(u32, dp->link_train.lane_count, max_lanes);
+	dp->link_train.lane_count = min_t(u32, dp->link_train.max_lane_count, max_lanes);
 
 	/* Setup TX lane rate */
 	if (analogix_dp_select_rx_bandwidth(dp)) {
@@ -918,6 +978,7 @@ static int analogix_dp_fast_link_train(struct analogix_dp_device *dp)
 	analogix_dp_set_link_bandwidth(dp, dp->link_train.link_rate);
 	analogix_dp_set_lane_count(dp, dp->link_train.lane_count);
 	analogix_dp_set_lane_link_training(dp);
+	analogix_dp_enable_assr_mode(dp, dp->link_train.assr);
 	analogix_dp_enable_enhanced_mode(dp, dp->link_train.enhanced_framing);
 
 	/* source Set training pattern 1 */
@@ -1318,9 +1379,11 @@ static int analogix_dp_commit(struct analogix_dp_device *dp)
 		return ret;
 	}
 
-	if (device_property_read_bool(dp->dev, "panel-self-test"))
+	if (device_property_read_bool(dp->dev, "panel-self-test")) {
+		dev_info(dp->dev, "Enter panel self test mode\n");
 		return drm_dp_dpcd_writeb(&dp->aux, DP_EDP_CONFIGURATION_SET,
 					  DP_PANEL_SELF_TEST_ENABLE);
+	}
 
 	ret = analogix_dp_train_link(dp);
 	if (ret) {
@@ -1444,6 +1507,7 @@ static int analogix_dp_disable_psr(struct analogix_dp_device *dp)
 static int analogix_dp_get_modes(struct drm_connector *connector)
 {
 	struct analogix_dp_device *dp = to_dp(connector);
+	struct drm_display_info *di = &connector->display_info;
 	struct edid *edid;
 	int ret, num_modes = 0;
 
@@ -1480,6 +1544,12 @@ static int analogix_dp_get_modes(struct drm_connector *connector)
 
 		analogix_dp_phy_power_off(dp);
 	}
+
+	if (!di->color_formats)
+		di->color_formats = DRM_COLOR_FORMAT_RGB444;
+
+	if (!di->bpc)
+		di->bpc = 8;
 
 	if (dp->plat_data->get_modes)
 		num_modes += dp->plat_data->get_modes(dp->plat_data, connector);
@@ -1553,13 +1623,13 @@ analogix_dp_detect(struct analogix_dp_device *dp)
 
 	if (!analogix_dp_detect_hpd(dp)) {
 		/* Initialize by reading RX's DPCD */
-		ret = analogix_dp_get_max_rx_bandwidth(dp, &dp->link_train.link_rate);
+		ret = analogix_dp_get_max_rx_bandwidth(dp, &dp->link_train.max_link_rate);
 		if (ret) {
 			dev_err(dp->dev, "failed to read max link rate\n");
 			goto out;
 		}
 
-		ret = analogix_dp_get_max_rx_lane_count(dp, &dp->link_train.lane_count);
+		ret = analogix_dp_get_max_rx_lane_count(dp, &dp->link_train.max_lane_count);
 		if (ret) {
 			dev_err(dp->dev, "failed to read max lane count\n");
 			goto out;
@@ -1650,12 +1720,17 @@ static int analogix_dp_bridge_attach(struct drm_bridge *bridge,
 	struct analogix_dp_device *dp = bridge->driver_private;
 	struct drm_encoder *encoder = dp->encoder;
 	struct drm_connector *connector = NULL;
+	struct drm_bridge *last_bridge;
+	struct drm_panel *panel = NULL;
 	int ret = 0;
 
 	if (!bridge->encoder) {
 		DRM_ERROR("Parent encoder object not found");
 		return -ENODEV;
 	}
+
+	if (!dp->plat_data->panel)
+		dp->dp_mode = true;
 
 	if (dp->plat_data->bridge) {
 		ret = drm_bridge_attach(bridge->encoder, dp->plat_data->bridge, bridge,
@@ -1665,7 +1740,18 @@ static int analogix_dp_bridge_attach(struct drm_bridge *bridge,
 			DRM_ERROR("Failed to attach external bridge: %d\n", ret);
 			return ret;
 		}
+
+		last_bridge = list_last_entry(&bridge->encoder->bridge_chain,
+					      struct drm_bridge, chain_node);
+		ret = drm_of_find_panel_or_bridge(last_bridge->of_node, 1, -1, &panel, NULL);
+		if (!ret && panel)
+			dp->dp_mode = false;
 	}
+
+	if (of_property_read_bool(dp->dev->of_node, "dp-mode"))
+		dp->dp_mode = true;
+	else if (of_property_read_bool(dp->dev->of_node, "edp-mode"))
+		dp->dp_mode = false;
 
 	if (flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR)
 		return 0;
@@ -2107,9 +2193,9 @@ analogix_dp_bridge_mode_valid(struct drm_bridge *bridge,
 		min_bpp = 24;
 
 	max_link_rate = min_t(u32, dp->video_info.max_link_rate,
-			      dp->link_train.link_rate);
+			      dp->link_train.max_link_rate);
 	max_lane_count = min_t(u32, dp->video_info.max_lane_count,
-			       dp->link_train.lane_count);
+			       dp->link_train.max_lane_count);
 	if (analogix_dp_link_config_validate(max_link_rate, max_lane_count) &&
 	    !analogix_dp_bandwidth_ok(dp, &m, min_bpp,
 				      drm_dp_bw_code_to_link_rate(max_link_rate),
@@ -2162,8 +2248,8 @@ static u32 *analogix_dp_bridge_atomic_get_output_bus_fmts(struct drm_bridge *bri
 
 		if (!analogix_dp_bandwidth_ok(dp, &crtc_state->mode,
 					      analogix_dp_get_output_bpp(fmt),
-					      drm_dp_bw_code_to_link_rate(dp->link_train.link_rate),
-					      dp->link_train.lane_count))
+					      drm_dp_bw_code_to_link_rate(dp->link_train.max_link_rate),
+					      dp->link_train.max_lane_count))
 			continue;
 
 		output_fmts[j++] = fmt->bus_format;
@@ -2402,6 +2488,7 @@ static void analogix_dp_link_train_restore(struct analogix_dp_device *dp)
 
 	dp->link_train.link_rate = link_rate;
 	dp->link_train.lane_count = lane_count;
+	dp->link_train.assr = analogix_dp_get_assr_mode(dp);
 	dp->link_train.enhanced_framing = analogix_dp_get_enhanced_mode(dp);
 	dp->link_train.ssc = !!(spread & DP_MAX_DOWNSPREAD_0_5);
 

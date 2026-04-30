@@ -2,7 +2,7 @@
 /*
  * serdes-panel.c  --  drm panel access for different serdes chips
  *
- * Copyright (c) 2023-2028 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2023-2028 Rockchip Electronics Co., Ltd.
  *
  * Author: luowei <lw@rock-chips.com>
  */
@@ -29,6 +29,7 @@ static int serdes_panel_prepare(struct drm_panel *panel)
 	if (serdes->chip_data->panel_ops && serdes->chip_data->panel_ops->prepare)
 		ret = serdes->chip_data->panel_ops->prepare(serdes);
 
+	serdes_set_pinctrl_sleep(serdes);
 	serdes_set_pinctrl_default(serdes);
 
 	SERDES_DBG_MFD("%s: %s\n", __func__, serdes->chip_data->name);
@@ -145,10 +146,6 @@ static int serdes_panel_parse_dt(struct serdes_panel *serdes_panel)
 
 	serdes_panel->width_mm = panel_size[0];
 	serdes_panel->height_mm = panel_size[1];
-
-	serdes_panel->link_rate = link_rate_count_ssc[0];
-	serdes_panel->lane_count = link_rate_count_ssc[1];
-	serdes_panel->ssc = link_rate_count_ssc[2];
 
 	if (of_find_property(dev->of_node, "panel-size", &len)) {
 		len /= sizeof(unsigned int);

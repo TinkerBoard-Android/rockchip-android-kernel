@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Copyright (C) Rockchip Electronics Co.Ltd
+ * Copyright (C) Rockchip Electronics Co., Ltd.
  * Author:
  *      Algea Cao <algea.cao@rock-chips.com>
  */
@@ -70,6 +70,17 @@
 
 #define HDMI_HDCP2_AUTH		BIT(1)
 #define HDMI_HDCP14_AUTH	BIT(0)
+
+#define HDMI_CTRL_CLK_EN	0x15
+
+#define DW_HDMI_QP_RGB		0
+#define DW_HDMI_QP_YUV422	0x1
+#define DW_HDMI_QP_YUV444	0x2
+#define DW_HDMI_QP_YUV420	0x3
+#define DW_HDMI_QP_DSC		0xb
+
+#define IPI_FORMAT_MASK		0xf
+#define IPI_COLOR_DEPTH_MASK	0xf0
 
 static const unsigned int dw_hdmi_cable[] = {
 	EXTCON_DISP_HDMI,
@@ -274,6 +285,7 @@ struct dw_hdmi_qp {
 
 	u8 edid[HDMI_EDID_LEN];
 	u8 vendor_info[VENDOR_INFO_LEN];
+	u32 dovi_vsif[DOVI_VSIF_LEN];
 
 	struct {
 		const struct dw_hdmi_qp_phy_ops *ops;
@@ -290,7 +302,6 @@ struct dw_hdmi_qp {
 	bool sink_is_hdmi;
 	bool sink_has_audio;
 	bool dclk_en;
-	bool frl_switch;
 	bool cec_enable;
 	bool allm_enable;
 	bool support_hdmi;
@@ -308,12 +319,16 @@ struct dw_hdmi_qp {
 	bool rxsense;			/* rxsense state */
 	u8 phy_mask;			/* desired phy int mask settings */
 	u8 mc_clkdis;			/* clock disable register */
-	u8 hdcp_caps;
 	u8 hdcp_status;
+	u8 hdmi_changed_status;
+	u32 max_ffe_lv;
 
 	bool update;
 	bool hdr2sdr;
+	bool flt_no_timeout;
 
+	u8 next_tfr;
+	bool m_const;
 	u32 scdc_intr;
 	u32 flt_intr;
 	u32 earc_intr;
@@ -347,6 +362,9 @@ struct dw_hdmi_qp {
 	hdmi_codec_plugged_cb plugged_cb;
 	struct device *codec_dev;
 	enum drm_connector_status last_connector_result;
+
+	struct work_struct flt_work;
+	struct workqueue_struct *workqueue;
 };
 
 static inline void hdmi_writel(struct dw_hdmi_qp *hdmi, u32 val, int offset)
@@ -1001,9 +1019,23 @@ static const struct hdmi_quirk *get_hdmi_quirk(u8 *vendor_id)
 
 static void dw_hdmi_i2c_init(struct dw_hdmi_qp *hdmi)
 {
+	u64 scl_high_cnt, scl_low_cnt, val;
+
+	scl_high_cnt = hdmi->i2c->scl_high_ns;
+	scl_low_cnt = hdmi->i2c->scl_low_ns;
+
+	scl_high_cnt = scl_high_cnt * hdmi->refclk_rate;
+	scl_high_cnt = DIV_ROUND_CLOSEST_ULL(scl_high_cnt, 1000000000);
+
+	scl_low_cnt = scl_low_cnt * hdmi->refclk_rate;
+	scl_low_cnt = DIV_ROUND_CLOSEST_ULL(scl_low_cnt, 1000000000);
+
+	val = (scl_high_cnt & 0xffff) << 16 | (scl_low_cnt & 0xffff);
+
 	/* Software reset */
 	hdmi_writel(hdmi, 0x01, I2CM_CONTROL0);
 
+	hdmi_writel(hdmi, val, I2CM_SM_SCL_CONFIG0);
 	hdmi_modb(hdmi, 0, I2CM_FM_EN, I2CM_INTERFACE_CONTROL0);
 
 	/* Clear DONE and ERROR interrupts */
@@ -1065,6 +1097,7 @@ static int dw_hdmi_i2c_read(struct dw_hdmi_qp *hdmi,
 			if (!stat) {
 				dev_err(hdmi->dev, "i2c read time out!\n");
 				hdmi_writel(hdmi, 0x01, I2CM_CONTROL0);
+				hdmi_modb(hdmi, 0, I2CM_WR_MASK, I2CM_INTERFACE_CONTROL0);
 				retry -= 10;
 				continue;
 			}
@@ -1073,6 +1106,7 @@ static int dw_hdmi_i2c_read(struct dw_hdmi_qp *hdmi,
 			if (i2c->stat & I2CM_NACK_RCVD_IRQ) {
 				dev_err(hdmi->dev, "i2c read err!\n");
 				hdmi_writel(hdmi, 0x01, I2CM_CONTROL0);
+				hdmi_modb(hdmi, 0, I2CM_WR_MASK, I2CM_INTERFACE_CONTROL0);
 				retry--;
 				usleep_range(10000, 11000);
 				continue;
@@ -1137,7 +1171,7 @@ static int dw_hdmi_i2c_write(struct dw_hdmi_qp *hdmi,
 
 			reinit_completion(&i2c->cmp);
 
-			hdmi_writel(hdmi, *buf++, I2CM_INTERFACE_WRDATA_0_3);
+			hdmi_writel(hdmi, *buf, I2CM_INTERFACE_WRDATA_0_3);
 			hdmi_modb(hdmi, i2c->slave_reg++ << 12, I2CM_ADDR,
 				I2CM_INTERFACE_CONTROL0);
 			hdmi_modb(hdmi, I2CM_FM_WRITE, I2CM_WR_MASK,
@@ -1147,6 +1181,7 @@ static int dw_hdmi_i2c_write(struct dw_hdmi_qp *hdmi,
 			if (!stat) {
 				dev_err(hdmi->dev, "i2c write time out!\n");
 				hdmi_writel(hdmi, 0x01, I2CM_CONTROL0);
+				hdmi_modb(hdmi, 0, I2CM_WR_MASK, I2CM_INTERFACE_CONTROL0);
 				retry -= 10;
 				continue;
 			}
@@ -1155,11 +1190,13 @@ static int dw_hdmi_i2c_write(struct dw_hdmi_qp *hdmi,
 			if (i2c->stat & I2CM_NACK_RCVD_IRQ) {
 				dev_err(hdmi->dev, "i2c write nack!\n");
 				hdmi_writel(hdmi, 0x01, I2CM_CONTROL0);
+				hdmi_modb(hdmi, 0, I2CM_WR_MASK, I2CM_INTERFACE_CONTROL0);
 				retry--;
 				usleep_range(10000, 11000);
 				continue;
 			}
 			/* write success */
+			buf++;
 			break;
 		}
 		hdmi_modb(hdmi, 0, I2CM_WR_MASK, I2CM_INTERFACE_CONTROL0);
@@ -1512,6 +1549,7 @@ static void hdmi_config_AVI(struct dw_hdmi_qp *hdmi,
 		hdmi_infoframe_set_checksum(buff, 17);
 	} else if (is_hdmi2_sink(connector) && hdmi_quirk_vsi(connector, hdmi->vendor_info)) {
 		buff[7] = hdmi->vic;
+		hdmi_infoframe_set_checksum(buff, 17);
 	}
 
 	/*
@@ -1558,14 +1596,22 @@ static void hdmi_config_vendor_specific_infoframe(struct dw_hdmi_qp *hdmi,
 	struct dw_hdmi_link_config *link_cfg = NULL;
 	void *data = hdmi->plat_data->phy_data;
 
+	hdmi_modb(hdmi, 0, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
+
+	if (hdmi->dovi_vsif[0]) {
+		for (i = 0; i < 8; i++)
+			hdmi_writel(hdmi, hdmi->dovi_vsif[i], PKT_VSI_CONTENTS0 + i * 4);
+
+		goto out;
+	}
+
 	if (hdmi->plat_data->get_link_cfg)
 		link_cfg = hdmi->plat_data->get_link_cfg(data);
 
-	hdmi_modb(hdmi, 0, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
 	for (i = 0; i <= 7; i++)
 		hdmi_writel(hdmi, 0, PKT_VSI_CONTENTS0 + i * 4);
 
-	if (hdmi->allm_enable && (link_cfg->add_func & SUPPORT_HDMI_ALLM)) {
+	if (hdmi->allm_enable && link_cfg->allm_supported) {
 		buffer[0] = VSI_PKT_TYPE;
 		buffer[1] = VSI_PKT_VERSION;
 		buffer[2] = 5;
@@ -1627,6 +1673,7 @@ static void hdmi_config_vendor_specific_infoframe(struct dw_hdmi_qp *hdmi,
 
 	hdmi_writel(hdmi, 0, PKT_VSI_CONTENTS7);
 
+out:
 	hdmi_modb(hdmi, 0, PKTSCHED_VSI_FIELDRATE, PKTSCHED_PKT_CONFIG1);
 	hdmi_modb(hdmi, PKTSCHED_VSI_TX_EN, PKTSCHED_VSI_TX_EN,
 		  PKTSCHED_PKT_EN);
@@ -1721,6 +1768,67 @@ static void hdmi_config_CVTEM(struct dw_hdmi_qp *hdmi)
 
 	hdmi_modb(hdmi, PKTSCHED_EMP_CVTEM_TX_EN, PKTSCHED_EMP_CVTEM_TX_EN,
 		  PKTSCHED_PKT_EN);
+}
+
+static void dw_hdmi_qp_config_vtem_class1(struct dw_hdmi_qp *hdmi, bool m_const, u8 next_tfr)
+{
+	struct drm_display_mode *mode = &hdmi->previous_mode;
+	u8 ds_type = 0;
+	u8 sync = 1;
+	u8 vfr = 1;
+	u8 afr = 0;
+	u8 new = 1;
+	u8 end = 1;
+	u8 data_set_length = 4;
+	u8 base_vfp;
+	u16 base_refresh_l, base_refresh_h;
+	u32 val, i;
+
+	if (!next_tfr) {
+		hdmi_modb(hdmi, 0, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
+		return;
+	}
+
+	val = 0xc0 << 8;
+	hdmi_writel(hdmi, val, PKT_EMP_VTEM_CONTENTS0);
+
+	val = new << 7 | end << 6 | ds_type << 4 | afr << 3 |
+	      vfr << 2 | sync << 1;
+	hdmi_writel(hdmi, val, PKT_EMP_VTEM_CONTENTS1);
+
+	if (m_const)
+		val = 0x6 << 24;
+	else
+		val = 0x4 << 24;
+
+	val |= data_set_length << 16;
+	hdmi_writel(hdmi, val, PKT_EMP_VTEM_CONTENTS2);
+
+	base_vfp = mode->vsync_start - mode->vdisplay;
+	base_refresh_l = drm_mode_vrefresh(mode);
+	base_refresh_h = (base_refresh_l >> 8) & 0x3;
+	base_refresh_l &= 0xff;
+
+	val = base_refresh_l << 16 | next_tfr << 11 | base_refresh_h << 8 | base_vfp;
+	hdmi_writel(hdmi, val, PKT_EMP_VTEM_CONTENTS3);
+
+	for (i = PKT_EMP_VTEM_CONTENTS4; i <= PKT_EMP_VTEM_CONTENTS7; i += 4)
+		hdmi_writel(hdmi, 0, i);
+
+	hdmi_modb(hdmi, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
+}
+
+static void dw_hdmi_qp_config_vtem(struct dw_hdmi_qp *hdmi)
+{
+	if (hdmi->disabled || !hdmi->dclk_en)
+		return;
+
+	if (!hdmi->next_tfr) {
+		hdmi_modb(hdmi, 0, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
+		return;
+	}
+
+	dw_hdmi_qp_config_vtem_class1(hdmi, hdmi->m_const, hdmi->next_tfr);
 }
 
 static void hdmi_config_drm_infoframe(struct dw_hdmi_qp *hdmi,
@@ -1841,19 +1949,90 @@ static int hdmi_set_frl_mask(int frl_rate)
 	return 0;
 }
 
-static int hdmi_start_flt(struct dw_hdmi_qp *hdmi, u8 rate)
+static int hdmi_set_frl_actual(int frl_level)
 {
-	u8 val;
-	u32 value;
-	u8 ffe_lv = 0;
-	int i = 0;
-	bool ltsp = false;
+	switch (frl_level) {
+	case FRL_12GBPS_4LANE:
+		return 48;
+	case FRL_10GBPS_4LANE:
+		return 40;
+	case FRL_8GBPS_4LANE:
+		return 32;
+	case FRL_6GBPS_4LANE:
+		return 24;
+	case FRL_6GBPS_3LANE:
+		return 18;
+	case FRL_3GBPS_3LANE:
+		return 9;
+	}
 
-	hdmi_modb(hdmi, AVP_DATAPATH_VIDEO_SWDISABLE,
-		  AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
+	return 0;
+}
 
-	/* reset avp data path */
-	hdmi_writel(hdmi, BIT(6), GLOBAL_SWRESET_REQUEST);
+enum flt_state {
+	LTS1 = 0,	/* Read edid */
+	LTS2,		/* Prepare for frl */
+	LTS3,		/* Training in progress */
+	LTS4,		/* Update frl_rate */
+	LTSP,		/* Training passed */
+	LTSL,		/* Exit frl mode */
+};
+
+static bool dw_hdmi_qp_is_disabled(struct dw_hdmi_qp *hdmi)
+{
+	if (hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data) == connector_status_disconnected)
+		return true;
+
+	mutex_lock(&hdmi->mutex);
+	if (hdmi->disabled) {
+		mutex_unlock(&hdmi->mutex);
+		return true;
+	}
+	mutex_unlock(&hdmi->mutex);
+
+	return false;
+}
+
+/* check sink version and if flt no timeout mode */
+static int dw_hdmi_qp_flt_lts1(struct dw_hdmi_qp *hdmi)
+{
+	u8 val = 0;
+
+	mutex_lock(&hdmi->audio_mutex);
+	if (hdmi->dclk_en) {
+		hdmi_modb(hdmi, AVP_DATAPATH_VIDEO_SWDISABLE,
+			  AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
+
+		/* reset avp data path */
+		hdmi_writel(hdmi, BIT(6), GLOBAL_SWRESET_REQUEST);
+	} else {
+		dev_err(hdmi->dev, "hdmi dclk is disabled, lts1 failed\n");
+		mutex_unlock(&hdmi->audio_mutex);
+		return LTSL;
+	}
+	mutex_unlock(&hdmi->audio_mutex);
+
+	drm_scdc_readb(hdmi->ddc, SCDC_SINK_VERSION, &val);
+	if (!val) {
+		dev_err(hdmi->dev, "scdc sink version is zero, lts1 failed\n");
+		return LTSL;
+	}
+	drm_scdc_writeb(hdmi->ddc, SCDC_SOURCE_VERSION, 1);
+	drm_scdc_readb(hdmi->ddc, SCDC_SOURCE_TEST_CONFIG, &val);
+	if (val & BIT(5))
+		hdmi->flt_no_timeout = true;
+	else
+		hdmi->flt_no_timeout = false;
+
+	return LTS2;
+}
+
+/* check if sink is ready to training and set source output frl rate/max ffe level */
+static int dw_hdmi_qp_flt_lts2(struct dw_hdmi_qp *hdmi, u8 rate)
+{
+	int i;
+	u8 val = 0;
+	u8 flt_rate = hdmi_set_frl_mask(rate);
 
 	/* FLT_READY & FFE_LEVELS read */
 	for (i = 0; i < 20; i++) {
@@ -1864,75 +2043,293 @@ static int hdmi_start_flt(struct dw_hdmi_qp *hdmi, u8 rate)
 	}
 
 	if (i == 20) {
-		dev_err(hdmi->dev, "sink flt isn't ready\n");
-		return -EINVAL;
+		dev_err(hdmi->dev, "sink flt isn't ready,SCDC_STATUS_FLAGS_0:0x%x\n", val);
+		return LTSL;
 	}
 
-	/* clear flt flags */
-	drm_scdc_readb(hdmi->ddc, 0x10, &val);
-	if (val & BIT(5))
-		drm_scdc_writeb(hdmi->ddc, 0x10, BIT(5));
-
 	/* max ffe level 3 */
-	val = 0 << 4 | hdmi_set_frl_mask(rate);
-	drm_scdc_writeb(hdmi->ddc, 0x31, val);
+	val = hdmi->max_ffe_lv << 4 | flt_rate;
+	drm_scdc_writeb(hdmi->ddc, SCDC_CONFIG_1, val);
+	drm_scdc_writeb(hdmi->ddc, SCDC_CONFIG_0, 0);
 
-	/* select FRL_RATE & FFE_LEVELS */
-	hdmi_writel(hdmi, ffe_lv, FLT_CONFIG0);
+	return LTS3;
+}
+
+static void dw_hdmi_qp_set_ltp(struct dw_hdmi_qp *hdmi, u32 value, bool flt_no_timeout)
+{
+	/* support hfr1-10, send old ltp when all lane is 3 */
+	if (!flt_no_timeout && value == 0x3333f)
+		value = hdmi_readl(hdmi, FLT_CONFIG1);
+
+	hdmi_writel(hdmi, value, FLT_CONFIG1);
+}
+
+/*
+ * conducts link training for the specified frl rate
+ * send sink request ltp or change ffe level
+ */
+static int dw_hdmi_qp_flt_lts3(struct dw_hdmi_qp *hdmi, u8 rate)
+{
+	u8 val;
+	int i = 0, ret = 0;
+	u8 src_test_cfg = 0;
+	u32 value;
+	u8 ffe_lv = 0;
 
 	/* we set max 2s timeout */
 	i = 4000;
-	while (i--) {
+	while (i > 0 || hdmi->flt_no_timeout) {
+		if (dw_hdmi_qp_is_disabled(hdmi)) {
+			dev_info(hdmi->dev, "hdmi dclk is disabled, stop flt\n");
+			break;
+		}
+
+		i--;
 		/* source should poll update flag every 2ms or less */
 		usleep_range(400, 500);
-		drm_scdc_readb(hdmi->ddc, 0x10, &val);
 
-		if (!(val & 0x30))
-			continue;
+		drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val);
 
-		if (val & BIT(5)) {
-			u8 reg_val, ln0, ln1, ln2, ln3;
-
-			drm_scdc_readb(hdmi->ddc, 0x41, &reg_val);
-			ln0 = reg_val & 0xf;
-			ln1 = (reg_val >> 4) & 0xf;
-
-			drm_scdc_readb(hdmi->ddc, 0x42, &reg_val);
-			ln2 = reg_val & 0xf;
-			ln3 = (reg_val >> 4) & 0xf;
-
-			if (!ln0 && !ln1 && !ln2 && !ln3) {
-				dev_info(hdmi->dev, "goto ltsp\n");
-				ltsp = true;
-				hdmi_writel(hdmi, 0, FLT_CONFIG1);
-			} else if ((ln0 == 0xf) | (ln1 == 0xf) | (ln2 == 0xf) | (ln3 == 0xf)) {
-				dev_err(hdmi->dev, "goto lts4\n");
-				break;
-			} else if ((ln0 == 0xe) | (ln1 == 0xe) | (ln2 == 0xe) | (ln3 == 0xe)) {
-				dev_info(hdmi->dev, "goto ffe\n");
-				break;
-			} else {
-				value = (ln3 << 16) | (ln2 << 12) | (ln1 << 8) | (ln0 << 4) | 0xf;
-				hdmi_writel(hdmi, value, FLT_CONFIG1);
+		/* SOURCE_TEST_UPDATE */
+		if (val & BIT(3)) {
+			/* quit test mode */
+			drm_scdc_readb(hdmi->ddc, SCDC_SOURCE_TEST_CONFIG, &src_test_cfg);
+			if (hdmi->flt_no_timeout && !(src_test_cfg & BIT(5))) {
+				DRM_DEV_DEBUG_DRIVER(hdmi->dev, "flt get out of test mode\n");
+				hdmi->flt_no_timeout = false;
+			} else if (!hdmi->flt_no_timeout && (src_test_cfg & BIT(5))) {
+				DRM_DEV_DEBUG_DRIVER(hdmi->dev, "flt go into test mode\n");
+				hdmi->flt_no_timeout = true;
 			}
 		}
 
-		/* only clear frl_start and flt_update */
-		drm_scdc_writeb(hdmi->ddc, 0x10, val & 0x30);
-
-		if ((val & BIT(4)) && ltsp) {
-			hdmi_modb(hdmi, 0, AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
-			dev_info(hdmi->dev, "flt success\n");
-			break;
+		if (!(val & SCDC_CONFIG_0)) {
+			/* clear SOURCE_TEST_UPDATE flag */
+			if (val & BIT(3))
+				drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, val);
+			continue;
 		}
+
+		/* flt_update */
+		if (val & BIT(5)) {
+			u8 reg_val, ln0, ln1, ln2, ln3;
+
+			drm_scdc_readb(hdmi->ddc, SCDC_STATUS_FLAGS_1, &reg_val);
+			ln0 = reg_val & 0xf;
+			ln1 = (reg_val >> 4) & 0xf;
+
+			drm_scdc_readb(hdmi->ddc, SCDC_STATUS_FLAGS_2, &reg_val);
+			ln2 = reg_val & 0xf;
+			ln3 = (reg_val >> 4) & 0xf;
+
+			DRM_DEV_DEBUG_DRIVER(hdmi->dev, "ln0:0x%x,ln1:0x%x,ln2:0x%x,ln3:0x%x\n",
+					     ln0, ln1, ln2, ln3);
+
+			if (!ln0 && !ln1 && !ln2 && !ln3) {
+				dev_info(hdmi->dev, "Training finish, go to ltsp\n");
+				mutex_lock(&hdmi->audio_mutex);
+				if (hdmi->dclk_en) {
+					hdmi_writel(hdmi, 0, FLT_CONFIG1);
+					ret = LTSP;
+				} else {
+					dev_err(hdmi->dev, "hdmi dclk is disabled, goto ltsp failed\n");
+					ret = LTSL;
+				}
+				mutex_unlock(&hdmi->audio_mutex);
+			} else if ((ln0 == 0xf) | (ln1 == 0xf) | (ln2 == 0xf) | (ln3 == 0xf)) {
+				dev_err(hdmi->dev, "goto lts4\n");
+				ret = LTS4;
+			} else if ((ln0 == 0xe) | (ln1 == 0xe) | (ln2 == 0xe) | (ln3 == 0xe)) {
+				dev_info(hdmi->dev, "goto ffe\n");
+				if (ffe_lv < 3) {
+					hdmi->phy.ops->set_ffe(hdmi, hdmi->phy.data, ++ffe_lv);
+				} else {
+					dev_err(hdmi->dev, "ffe level out of range\n");
+					ret = LTSL;
+				}
+			} else {
+				mutex_lock(&hdmi->audio_mutex);
+				if (hdmi->dclk_en) {
+					value = (ln3 << 16) | (ln2 << 12) | (ln1 << 8) |
+						(ln0 << 4) | 0xf;
+
+					dw_hdmi_qp_set_ltp(hdmi, value, hdmi->flt_no_timeout);
+				} else {
+					dev_err(hdmi->dev, "hdmi dclk is disabled, set ltp failed\n");
+					ret = LTSL;
+				}
+				mutex_unlock(&hdmi->audio_mutex);
+			}
+
+			/* only clear flt_update */
+			drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, val);
+		}
+
+		if (ret)
+			break;
+	}
+
+	if (!ret) {
+		ret = LTSL;
+		dev_err(hdmi->dev, "lts3 time out, goto ltsl\n");
+	}
+
+	return ret;
+}
+
+/* sink request frl rate change, start training for a new rate. */
+static int dw_hdmi_qp_flt_lts4(struct dw_hdmi_qp *hdmi, u8 *rate)
+{
+	u8 actual_rate;
+	void *data = hdmi->plat_data->phy_data;
+	u8 flt_rate = hdmi_set_frl_mask(*rate);
+
+	/* we don't use frl rate below 24G */
+	if (flt_rate == FRL_8GBPS_4LANE) {
+		dev_err(hdmi->dev, "goto ltsl\n");
+		return LTSL;
+	}
+
+	/* disable phy */
+	hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
+	if (hdmi->plat_data->link_clk_set)
+		hdmi->plat_data->link_clk_set(data, false);
+
+	/* set lower frl rate */
+	flt_rate--;
+	actual_rate = hdmi_set_frl_actual(flt_rate);
+	if (hdmi->plat_data->force_frl_rate)
+		hdmi->plat_data->force_frl_rate(data, actual_rate);
+
+	if (hdmi->plat_data->link_clk_set)
+		hdmi->plat_data->link_clk_set(data, true);
+
+	/* enable phy */
+	hdmi->phy.ops->init(hdmi, hdmi->phy.data, &hdmi->previous_mode);
+
+	*rate = actual_rate;
+	/* set new rate */
+	drm_scdc_writeb(hdmi->ddc, SCDC_CONFIG_1, (hdmi->max_ffe_lv << 4 | flt_rate));
+	drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(5));
+
+	dev_info(hdmi->dev, "from lts4 go to lts3\n");
+	return LTS3;
+}
+
+/* training is passed, start poll sink check if sink want to change rate or exit frl mode */
+static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi)
+{
+	u8 val = 0;
+	int i = 4000;
+
+	/* wait frl start */
+	while (i--) {
+		if (dw_hdmi_qp_is_disabled(hdmi)) {
+			dev_info(hdmi->dev, "hdmi dclk is disabled, quit ltsp\n");
+			return LTSL;
+		}
+
+		/* source should poll update flag every 2ms or less */
+		usleep_range(400, 500);
+
+		drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val);
+
+		if (!(val & SCDC_CONFIG_0))
+			continue;
+
+		mutex_lock(&hdmi->audio_mutex);
+		if (hdmi->dclk_en) {
+			/* flt_start */
+			if (val & BIT(4)) {
+				hdmi_modb(hdmi, 0, AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
+				/* clear flt_start */
+				drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(4));
+				hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
+				hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN,
+					  PKTSCHED_PKT_EN);
+				dev_info(hdmi->dev, "flt success\n");
+				mutex_unlock(&hdmi->audio_mutex);
+				break;
+			} else if (val & BIT(5)) {
+				hdmi_modb(hdmi, AVP_DATAPATH_VIDEO_SWDISABLE,
+					  AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
+				drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(5));
+				mutex_unlock(&hdmi->audio_mutex);
+				return LTS3;
+			}
+		} else {
+			mutex_unlock(&hdmi->audio_mutex);
+			dev_err(hdmi->dev, "hdmi dclk is disabled, wait frl start failed\n");
+			return LTSL;
+		}
+		mutex_unlock(&hdmi->audio_mutex);
 	}
 
 	if (i < 0) {
-		dev_err(hdmi->dev, "flt time out\n");
-		return -ETIMEDOUT;
+		dev_err(hdmi->dev, "wait flt_start or flt_update time out, SCDC_UPDATE_0:0x%x\n",
+			val);
+		return LTSL;
 	}
 
-	return 0;
+	/*
+	 * For compatibility with tv changhong d8k no signal issue,
+	 * not hdmi protocol requirements.
+	 */
+	for (i = 0; i < 200; i++) {
+		hdmi_modb(hdmi, PKTSCHED_NULL_TX_EN, PKTSCHED_NULL_TX_EN, PKTSCHED_PKT_EN);
+		usleep_range(50, 60);
+		hdmi_modb(hdmi, 0, PKTSCHED_NULL_TX_EN, PKTSCHED_PKT_EN);
+		usleep_range(50, 60);
+	}
+
+	i = 5;
+	/* flt success poll flt_update */
+	while (1) {
+		if (dw_hdmi_qp_is_disabled(hdmi)) {
+			dev_info(hdmi->dev, "hdmi dclk is disabled, stop poll flt_update\n");
+			return LTSL;
+		}
+
+		if (!i) {
+			i = 5;
+			drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val);
+
+			mutex_lock(&hdmi->audio_mutex);
+			if (hdmi->dclk_en) {
+				if (val & BIT(5)) {
+					hdmi_writel(hdmi, 1, PKTSCHED_PKT_CONTROL0);
+					hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN,
+						  PKTSCHED_PKT_EN);
+					msleep(50);
+					hdmi_modb(hdmi, AVP_DATAPATH_VIDEO_SWDISABLE,
+						AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
+					drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(5));
+					mutex_unlock(&hdmi->audio_mutex);
+					return LTS2;
+				}
+			} else {
+				mutex_unlock(&hdmi->audio_mutex);
+				dev_info(hdmi->dev,
+					 "hdmi is disconnected, stop poll flt update flag\n");
+				return LTSL;
+			}
+			mutex_unlock(&hdmi->audio_mutex);
+		}
+		/* after flt success source should poll update_flag at least once per 250ms */
+		msleep(20);
+		i--;
+	}
+
+	return LTSL;
+}
+
+/* exit frl mode, maybe it was a training failure or hdmi was disabled */
+static int dw_hdmi_qp_flt_ltsl(struct dw_hdmi_qp *hdmi)
+{
+	drm_scdc_writeb(hdmi->ddc, SCDC_CONFIG_1, 0);
+	drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(5));
+
+	return -EINVAL;
 }
 
 #define HDMI_MODE_FRL_MASK     BIT(30)
@@ -1941,14 +2338,11 @@ static int hdmi_set_op_mode(struct dw_hdmi_qp *hdmi,
 			    struct dw_hdmi_link_config *link_cfg,
 			    const struct drm_connector *connector)
 {
-	int frl_rate;
-	int i, ret = 0;
-
-	if (hdmi->frl_switch)
-		return 0;
+	int ret = 0;
 
 	if (!link_cfg->frl_mode) {
 		dev_info(hdmi->dev, "dw hdmi qp use tmds mode\n");
+		hdmi_modb(hdmi, 0, AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
 		hdmi_modb(hdmi, 0, OPMODE_FRL, LINK_CONFIG0);
 		hdmi_modb(hdmi, 0, OPMODE_FRL_4LANES, LINK_CONFIG0);
 		if (!hdmi->update) {
@@ -1971,31 +2365,14 @@ static int hdmi_set_op_mode(struct dw_hdmi_qp *hdmi,
 
 	hdmi_modb(hdmi, 1, OPMODE_FRL, LINK_CONFIG0);
 
-	frl_rate = link_cfg->frl_lanes * link_cfg->rate_per_lane;
-
 	ret = hdmi->phy.ops->init(hdmi, hdmi->phy.data, &hdmi->previous_mode);
-	if (ret)
-		return ret;
-	hdmi->disabled = false;
-
-	msleep(50);
-
-	ret = hdmi_start_flt(hdmi, frl_rate);
-	if (ret) {
-		hdmi_writel(hdmi, 0, FLT_CONFIG0);
-		drm_scdc_writeb(hdmi->ddc, 0x31, 0);
-		hdmi_modb(hdmi, 0, AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
-		return ret;
+	if (!ret) {
+		hdmi->disabled = false;
+		/* wait phy output stable then start flt */
+		msleep(50);
 	}
 
-	for (i = 0; i < 200; i++) {
-		hdmi_modb(hdmi, PKTSCHED_NULL_TX_EN, PKTSCHED_NULL_TX_EN, PKTSCHED_PKT_EN);
-		usleep_range(50, 60);
-		hdmi_modb(hdmi, 0, PKTSCHED_NULL_TX_EN, PKTSCHED_PKT_EN);
-		usleep_range(50, 60);
-	}
-
-	return 0;
+	return ret;
 }
 
 static unsigned long
@@ -2051,27 +2428,19 @@ static ssize_t hdcp_ddc_read(struct i2c_adapter *adapter, u8 address,
 	return 0;
 }
 
-static u8 dw_hdmi_qp_hdcp_capable(struct dw_hdmi_qp *hdmi)
+static bool is_sink_hdcp2_supported(struct dw_hdmi_qp *hdmi)
 {
-	u8 version = 0;
 	u8 bcaps;
 	int ret;
-
-	ret = hdcp_ddc_read(hdmi->ddc, HDMI_HDCP_ADDR, HDMI_BCAPS, &bcaps);
-	if (ret < 0)
-		dev_err(hdmi->dev, "get hdcp1.4 capable failed:%d\n", ret);
-
-	if (bcaps & HDMI_HDCP14_SUPPORT)
-		version |= SINK_CAP_HDCP14;
 
 	ret = hdcp_ddc_read(hdmi->ddc, HDMI_HDCP_ADDR, HDMI_HDCP2_VERSION, &bcaps);
 	if (ret < 0)
 		dev_err(hdmi->dev, "get hdcp2.x capable failed:%d\n", ret);
 
 	if (bcaps & HDMI_HDCP2_SUPPORT)
-		version |= SINK_CAP_HDCP2;
+		return true;
 
-	return version;
+	return false;
 }
 
 static void dw_hdmi_qp_hdcp_enable(struct dw_hdmi_qp *hdmi,
@@ -2084,10 +2453,8 @@ static void dw_hdmi_qp_hdcp_enable(struct dw_hdmi_qp *hdmi,
 	if (conn_state->content_protection != DRM_MODE_CONTENT_PROTECTION_DESIRED)
 		return;
 
-	hdmi->hdcp_caps = dw_hdmi_qp_hdcp_capable(hdmi);
-
 	/* sink support hdcp2.x */
-	if (hdmi->hdcp_caps & SINK_CAP_HDCP2) {
+	if (is_sink_hdcp2_supported(hdmi)) {
 		if (hdmi->plat_data->set_hdcp2_enable)
 			hdmi->plat_data->set_hdcp2_enable(data, true);
 
@@ -2096,9 +2463,48 @@ static void dw_hdmi_qp_hdcp_enable(struct dw_hdmi_qp *hdmi,
 		hdmi_modb(hdmi, HDCP2_ESM_P0_GPIO_OUT_2_CHG_IRQ,
 			  HDCP2_ESM_P0_GPIO_OUT_2_CHG_IRQ, AVP_3_INT_MASK_N);
 		hdmi_writel(hdmi, 0x35, HDCP2LOGIC_ESM_GPIO_IN);
-	} else if (hdmi->hdcp_caps & SINK_CAP_HDCP14) {
+	} else {
 		if (hdmi->hdcp && hdmi->hdcp->hdcp_start)
 			hdmi->hdcp->hdcp_start(hdmi->hdcp);
+	}
+}
+
+static void dw_hdmi_qp_flt_work(struct work_struct *p_work)
+{
+	struct dw_hdmi_qp *hdmi = container_of(p_work, struct dw_hdmi_qp, flt_work);
+	void *data = hdmi->plat_data->phy_data;
+	struct dw_hdmi_link_config *link_cfg = hdmi->plat_data->get_link_cfg(data);
+	u8 frl_rate;
+	int state = LTS1;
+
+	frl_rate = link_cfg->frl_lanes * link_cfg->rate_per_lane;
+
+	while (1) {
+		switch (state) {
+		case LTS1:
+			state = dw_hdmi_qp_flt_lts1(hdmi);
+			break;
+		case LTS2:
+			state = dw_hdmi_qp_flt_lts2(hdmi, frl_rate);
+			break;
+		case LTS3:
+			state = dw_hdmi_qp_flt_lts3(hdmi, frl_rate);
+			break;
+		case LTS4:
+			state = dw_hdmi_qp_flt_lts4(hdmi, &frl_rate);
+			break;
+		case LTSP:
+			state = dw_hdmi_qp_flt_ltsp(hdmi);
+			break;
+		case LTSL:
+			state = dw_hdmi_qp_flt_ltsl(hdmi);
+			break;
+		default:
+			dev_err(hdmi->dev, "flt failed\n");
+		}
+
+		if (state <= 0)
+			break;
 	}
 }
 
@@ -2180,7 +2586,7 @@ static int dw_hdmi_qp_setup(struct dw_hdmi_qp *hdmi,
 	hdmi->phy.ops->set_mode(hdmi, hdmi->phy.data, HDMI_MODE_FRL_MASK,
 				link_cfg->frl_mode);
 
-	if (!hdmi->update && !hdmi->frl_switch && hdmi->plat_data->link_clk_set)
+	if (!hdmi->update && hdmi->plat_data->link_clk_set)
 		hdmi->plat_data->link_clk_set(data, true);
 
 	/*
@@ -2245,11 +2651,11 @@ static int dw_hdmi_qp_setup(struct dw_hdmi_qp *hdmi,
 		hdmi_config_AVI(hdmi, connector, mode);
 		hdmi_config_vendor_specific_infoframe(hdmi, connector, mode);
 		hdmi_config_CVTEM(hdmi);
+		dw_hdmi_qp_config_vtem_class1(hdmi, hdmi->m_const, hdmi->next_tfr);
 		hdmi_config_drm_infoframe(hdmi, connector);
 		ret = hdmi_set_op_mode(hdmi, link_cfg, connector);
 		if (ret) {
 			dev_err(hdmi->dev, "%s hdmi set operation mode failed\n", __func__);
-			hdmi->frl_switch = false;
 			return ret;
 		}
 	} else {
@@ -2261,7 +2667,6 @@ static int dw_hdmi_qp_setup(struct dw_hdmi_qp *hdmi,
 		dev_info(hdmi->dev, "%s DVI mode\n", __func__);
 	}
 
-	hdmi->frl_switch = false;
 	return 0;
 }
 
@@ -2271,17 +2676,22 @@ dw_hdmi_connector_detect(struct drm_connector *connector, bool force)
 	struct dw_hdmi_qp *hdmi =
 		container_of(connector, struct dw_hdmi_qp, connector);
 	struct dw_hdmi_qp *secondary = NULL;
+	struct drm_display_mode *mode;
 	enum drm_connector_status result, result_secondary;
 
 	mutex_lock(&hdmi->mutex);
 	hdmi->force = DRM_FORCE_UNSPECIFIED;
 	mutex_unlock(&hdmi->mutex);
 
-	if (hdmi->panel || hdmi->force_kernel_output)
-		return connector_status_connected;
+	if (hdmi->panel || hdmi->force_kernel_output) {
+		result = connector_status_connected;
+		goto out;
+	}
 
-	if (hdmi->next_bridge && hdmi->next_bridge->ops & DRM_BRIDGE_OP_DETECT)
-		return drm_bridge_detect(hdmi->next_bridge);
+	if (hdmi->next_bridge && hdmi->next_bridge->ops & DRM_BRIDGE_OP_DETECT) {
+		result = drm_bridge_detect(hdmi->next_bridge);
+		goto out;
+	}
 
 	if (hdmi->plat_data->left)
 		secondary = hdmi->plat_data->left;
@@ -2297,6 +2707,21 @@ dw_hdmi_connector_detect(struct drm_connector *connector, bool force)
 			result = connector_status_connected;
 		else
 			result = connector_status_disconnected;
+	}
+
+out:
+	if (result == connector_status_connected) {
+		extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, true);
+		handle_plugged_change(hdmi, true);
+	} else {
+		if (!hdmi->next_bridge) {
+			drm_connector_update_edid_property(&hdmi->connector, NULL);
+			list_for_each_entry(mode, &hdmi->connector.modes, head)
+				mode->status = MODE_STALE;
+			drm_mode_prune_invalid(hdmi->connector.dev, &hdmi->connector.modes, false);
+		}
+		extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, false);
+		handle_plugged_change(hdmi, false);
 	}
 
 	return result;
@@ -2356,7 +2781,8 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 		container_of(connector, struct dw_hdmi_qp, connector);
 	struct hdr_static_metadata *metedata =
 		&connector->hdr_sink_metadata.hdmi_type1;
-	struct edid *edid;
+	const struct edid *edid = NULL;
+	const struct drm_edid *drm_edid;
 	struct drm_display_mode *mode;
 	struct drm_display_info *info = &connector->display_info;
 	void *data = hdmi->plat_data->phy_data;
@@ -2388,8 +2814,15 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 		}
 	}
 
-	if (hdmi->panel)
+	if (hdmi->panel) {
+		hdmi->support_hdmi = true;
+		hdmi->sink_is_hdmi = true;
+		hdmi->sink_has_audio = true;
+		info->hdmi.scdc.supported = true;
+		info->hdmi.scdc.scrambling.supported = true;
+		info->max_tmds_clock = HDMI20_MAX_TMDSCLK_KHZ;
 		return drm_panel_get_modes(hdmi->panel, connector);
+	}
 
 	if (hdmi->next_bridge && hdmi->next_bridge->ops & DRM_BRIDGE_OP_MODES)
 		return drm_bridge_get_modes(hdmi->next_bridge, connector);
@@ -2400,14 +2833,13 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 	memset(metedata, 0, sizeof(*metedata));
 	memset(hdmi->vendor_info, 0, VENDOR_INFO_LEN);
 
-	if (edid_blob_ptr && edid_blob_ptr->length) {
-		edid = kmalloc(edid_blob_ptr->length, GFP_KERNEL);
-		if (!edid)
-			return -ENOMEM;
-		memcpy(edid, edid_blob_ptr->data, edid_blob_ptr->length);
-	} else {
-		edid = drm_get_edid(connector, hdmi->ddc);
-	}
+	if (edid_blob_ptr && edid_blob_ptr->length)
+		drm_edid = drm_edid_alloc(edid_blob_ptr->data, edid_blob_ptr->length);
+	else
+		drm_edid = drm_edid_read_ddc(connector, hdmi->ddc);
+
+	if (drm_edid)
+		edid = drm_edid_raw(drm_edid);
 
 	if (edid) {
 		u8 *raw_edid = (u8 *)edid;
@@ -2417,17 +2849,20 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 
 		hdmi->support_hdmi = drm_detect_hdmi_monitor(edid);
 		hdmi->sink_has_audio = drm_detect_monitor_audio(edid);
-		drm_connector_update_edid_property(connector, edid);
 		if (hdmi->cec_notifier)
 			cec_notifier_set_phys_addr_from_edid(hdmi->cec_notifier, edid);
-		if (hdmi->plat_data->get_edid_dsc_info)
-			hdmi->plat_data->get_edid_dsc_info(data, edid);
+		if (hdmi->plat_data->get_edid_hdmi21_info)
+			hdmi->plat_data->get_edid_hdmi21_info(data, edid);
 		memcpy(hdmi->vendor_info, &raw_edid[8], VENDOR_INFO_LEN);
-		ret = drm_add_edid_modes(connector, edid);
+		ret = drm_edid_connector_update(connector, drm_edid);
+		if (hdmi->plat_data->get_dovi_data)
+			hdmi->plat_data->get_dovi_data(data, edid, connector);
 		if (hdmi->plat_data->get_colorimetry)
 			hdmi->plat_data->get_colorimetry(data, edid);
 		if (hdmi->plat_data->get_yuv422_format)
 			hdmi->plat_data->get_yuv422_format(connector, edid);
+		if (hdmi->plat_data->get_hdr10_plus_vsdb)
+			hdmi->plat_data->get_hdr10_plus_vsdb(data, edid, connector);
 		dw_hdmi_update_hdr_property(connector);
 		if (ret > 0 && hdmi->plat_data->split_mode) {
 			struct dw_hdmi_qp *secondary = NULL;
@@ -2440,24 +2875,24 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 
 			if (!secondary) {
 				kfree(edid);
+				kfree(drm_edid);
 				return -ENOMEM;
 			}
 			secondary_data = secondary->plat_data->phy_data;
-
-			list_for_each_entry(mode, &connector->probed_modes, head)
-				hdmi->plat_data->convert_to_split_mode(mode);
 
 			secondary->sink_is_hdmi = drm_detect_hdmi_monitor(edid);
 			secondary->sink_has_audio = drm_detect_monitor_audio(edid);
 			if (secondary->cec_notifier)
 				cec_notifier_set_phys_addr_from_edid(secondary->cec_notifier,
 								     edid);
-			if (secondary->plat_data->get_edid_dsc_info)
-				secondary->plat_data->get_edid_dsc_info(secondary_data, edid);
+			if (secondary->plat_data->get_edid_hdmi21_info)
+				secondary->plat_data->get_edid_hdmi21_info(secondary_data, edid);
 		}
 		kfree(edid);
+		kfree(drm_edid);
 	} else {
 		hdmi->support_hdmi = true;
+		hdmi->sink_is_hdmi = true;
 		hdmi->sink_has_audio = true;
 
 		if (hdmi->plat_data->split_mode) {
@@ -2482,18 +2917,22 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 				ret++;
 			}
 		}
-		if (ret > 0 && (hdmi->plat_data->split_mode || hdmi->plat_data->dual_connector_split)) {
-			struct drm_display_mode *mode;
 
-			list_for_each_entry(mode, &connector->probed_modes, head)
-				hdmi->plat_data->convert_to_split_mode(mode);
-		}
 		info->edid_hdmi_rgb444_dc_modes = 0;
 		info->edid_hdmi_ycbcr444_dc_modes = 0;
 		info->hdmi.y420_dc_modes = 0;
 		info->color_formats = 0;
+		info->hdmi.scdc.supported = true;
+		info->hdmi.scdc.scrambling.supported = true;
+		info->max_tmds_clock = HDMI20_MAX_TMDSCLK_KHZ;
 
 		dev_info(hdmi->dev, "failed to get edid\n");
+	}
+	if (ret > 0 && (hdmi->plat_data->split_mode || hdmi->plat_data->dual_connector_split)) {
+		struct drm_display_mode *mode;
+
+		list_for_each_entry(mode, &connector->probed_modes, head)
+			hdmi->plat_data->convert_to_split_mode(mode);
 	}
 
 	return ret;
@@ -2520,7 +2959,7 @@ void dw_hdmi_qp_set_allm_enable(struct dw_hdmi_qp *hdmi, bool enable)
 
 	hdmi->allm_enable = enable;
 
-	if (enable && !(link_cfg->add_func & SUPPORT_HDMI_ALLM)) {
+	if (enable && !link_cfg->allm_supported) {
 		hdmi->allm_enable = false;
 		dev_err(hdmi->dev, "sink don't support allm, allm won't be enabled\n");
 		return;
@@ -2529,6 +2968,82 @@ void dw_hdmi_qp_set_allm_enable(struct dw_hdmi_qp *hdmi, bool enable)
 	hdmi_config_vendor_specific_infoframe(hdmi, hdmi->curr_conn, &hdmi->previous_mode);
 }
 EXPORT_SYMBOL_GPL(dw_hdmi_qp_set_allm_enable);
+
+/*
+ * If userspace don't disable hdmi output when hdmi plug out,
+ * turn off hdmi signal output. Recovering hdmi status that
+ * before plug out via turn on hdmi signal output and do scdc
+ * communication when hdmi plug in.
+ */
+void dw_hdmi_qp_handle_hpd(struct dw_hdmi_qp *hdmi, bool enable)
+{
+	bool is_hdmi14 = false;
+
+	mutex_lock(&hdmi->mutex);
+	/* hdmi2.1 don't support keep vop output in current version */
+	if (hdmi->hdmi_data.video_mode.mtmdsclock > 600000000)
+		goto out;
+
+	mutex_lock(&hdmi->audio_mutex);
+	if (!hdmi->dclk_en)
+		goto err_dclk;
+
+	if (!enable && !hdmi->disabled) {
+		hdmi_writel(hdmi, 1, PKTSCHED_PKT_CONTROL0);
+		hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN, PKTSCHED_PKT_EN);
+		msleep(50);
+		hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
+		hdmi->disabled = true;
+		goto err_dclk;
+	}
+
+	if (hdmi->hdmi_data.video_mode.mtmdsclock <= 340000000)
+		is_hdmi14 = true;
+
+	if (enable && hdmi->disabled) {
+		if (!is_hdmi14) {
+			drm_scdc_set_high_tmds_clock_ratio(hdmi->ddc, 1);
+			drm_scdc_set_scrambling(hdmi->ddc, 1);
+			hdmi_writel(hdmi, 1, SCRAMB_CONFIG0);
+			/* Wait for resuming transmission of TMDS clock and data */
+			msleep(100);
+		} else {
+			drm_scdc_set_high_tmds_clock_ratio(hdmi->ddc, 0);
+			drm_scdc_set_scrambling(hdmi->ddc, 0);
+			hdmi_writel(hdmi, 0, SCRAMB_CONFIG0);
+		}
+
+		hdmi->phy.ops->init(hdmi, hdmi->phy.data, &hdmi->previous_mode);
+		hdmi->disabled = false;
+		msleep(50);
+		hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
+		hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN, PKTSCHED_PKT_EN);
+	}
+
+err_dclk:
+	mutex_unlock(&hdmi->audio_mutex);
+out:
+	mutex_unlock(&hdmi->mutex);
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_handle_hpd);
+
+void dw_hdmi_qp_set_qms(struct dw_hdmi_qp *hdmi, u8 next_tfr, u8 m_const)
+{
+	if (!hdmi)
+		return;
+
+	hdmi->next_tfr = next_tfr;
+	hdmi->m_const = m_const;
+
+	dw_hdmi_qp_config_vtem(hdmi);
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_set_qms);
+
+u8 dw_hdmi_qp_get_next_tfr(struct dw_hdmi_qp *hdmi)
+{
+	return hdmi->next_tfr;
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_get_next_tfr);
 
 static int
 dw_hdmi_atomic_connector_set_property(struct drm_connector *connector,
@@ -2572,20 +3087,107 @@ dw_hdmi_connector_set_property(struct drm_connector *connector,
 						     property, val);
 }
 
+static u64 dw_hdmi_qp_get_avi_color_fmt(struct dw_hdmi_qp *hdmi, u32 depth)
+{
+	u32 fmt;
+	u64 bus_format;
+
+	fmt = (hdmi_readl(hdmi, PKT_AVI_CONTENTS1) >> 13) & 0x3;
+
+	switch (fmt) {
+	case DW_HDMI_QP_YUV444:
+		if (!depth)
+			bus_format = MEDIA_BUS_FMT_YUV8_1X24;
+		else
+			bus_format = MEDIA_BUS_FMT_YUV10_1X30;
+		break;
+	case DW_HDMI_QP_YUV422:
+		bus_format = MEDIA_BUS_FMT_YUYV10_1X20;
+		break;
+	case DW_HDMI_QP_YUV420:
+		if (!depth)
+			bus_format = MEDIA_BUS_FMT_UYYVYY8_0_5X24;
+		else
+			bus_format = MEDIA_BUS_FMT_UYYVYY10_0_5X30;
+		break;
+	case DW_HDMI_QP_RGB:
+		if (!depth)
+			bus_format = MEDIA_BUS_FMT_RGB888_1X24;
+		else
+			bus_format = MEDIA_BUS_FMT_RGB101010_1X30;
+		break;
+	default:
+		dev_err(hdmi->dev, "can't get correct color format\n");
+		bus_format = MEDIA_BUS_FMT_YUV8_1X24;
+		break;
+	}
+
+	return bus_format;
+}
+
+static u64 dw_hdmi_qp_get_color_fmt(struct dw_hdmi_qp *hdmi)
+{
+	u32 fmt, depth;
+	u64 bus_format;
+
+	fmt = hdmi_readl(hdmi, VIDEO_INTERFACE_STATUS0);
+	depth = fmt & IPI_COLOR_DEPTH_MASK;
+	fmt = fmt & IPI_FORMAT_MASK;
+
+	switch (fmt) {
+	case DW_HDMI_QP_YUV444:
+		if (!depth)
+			bus_format = MEDIA_BUS_FMT_YUV8_1X24;
+		else
+			bus_format = MEDIA_BUS_FMT_YUV10_1X30;
+		break;
+	case DW_HDMI_QP_YUV422:
+		bus_format = MEDIA_BUS_FMT_YUYV10_1X20;
+		break;
+	case DW_HDMI_QP_YUV420:
+		if (!depth)
+			bus_format = MEDIA_BUS_FMT_UYYVYY8_0_5X24;
+		else
+			bus_format = MEDIA_BUS_FMT_UYYVYY10_0_5X30;
+		break;
+	case DW_HDMI_QP_RGB:
+		if (!depth)
+			bus_format = MEDIA_BUS_FMT_RGB888_1X24;
+		else
+			bus_format = MEDIA_BUS_FMT_RGB101010_1X30;
+		break;
+	/*
+	 * RK3588/RK3576 hdmi color format setting and dsc mode setting are
+	 * the same mask in the same register. If dsc is enabled for hdmi in
+	 * uboot, what color is hdmi output in uboot that cannot be obtained
+	 * from this register in kernel.
+	 * Since hdmi in dsc mode always sends avi infoframe, color format
+	 * of hdmi output in uboot can be read from the avi register.
+	 */
+	case DW_HDMI_QP_DSC:
+		bus_format = dw_hdmi_qp_get_avi_color_fmt(hdmi, depth);
+		break;
+	default:
+		dev_err(hdmi->dev, "can't get correct color format\n");
+		bus_format = MEDIA_BUS_FMT_YUV8_1X24;
+		break;
+	}
+
+	return bus_format;
+}
+
 static void dw_hdmi_attach_properties(struct dw_hdmi_qp *hdmi)
 {
 	u32 val;
 	u64 color = MEDIA_BUS_FMT_YUV8_1X24;
 	const struct dw_hdmi_property_ops *ops =
 				hdmi->plat_data->property_ops;
-	void *data = hdmi->plat_data->phy_data;
 	enum drm_connector_status connect_status =
 		hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data);
 
 	if ((connect_status == connector_status_connected) &&
 	    hdmi->initialized) {
-		if (hdmi->plat_data->get_grf_color_fmt)
-			color = hdmi->plat_data->get_grf_color_fmt(data);
+		color = dw_hdmi_qp_get_color_fmt(hdmi);
 
 		val = (hdmi_readl(hdmi, PKT_VSI_CONTENTS1) >> 8) & 0xffffff;
 		if (val == HDMI_FORUM_OUI)
@@ -2625,27 +3227,6 @@ dw_hdmi_connector_best_encoder(struct drm_connector *connector)
 		container_of(connector, struct dw_hdmi_qp, connector);
 
 	return hdmi->bridge.encoder;
-}
-
-static bool dw_hdmi_color_changed(struct drm_connector *connector,
-				  struct drm_atomic_state *state)
-{
-	struct dw_hdmi_qp *hdmi =
-		container_of(connector, struct dw_hdmi_qp, connector);
-	void *data = hdmi->plat_data->phy_data;
-	struct drm_connector_state *old_state =
-		drm_atomic_get_old_connector_state(state, connector);
-	struct drm_connector_state *new_state =
-		drm_atomic_get_new_connector_state(state, connector);
-	bool ret = false;
-
-	if (hdmi->plat_data->get_color_changed)
-		ret = hdmi->plat_data->get_color_changed(data);
-
-	if (new_state->colorspace != old_state->colorspace)
-		ret = true;
-
-	return ret;
 }
 
 static bool hdr_metadata_equal(struct dw_hdmi_qp *hdmi, const struct drm_connector_state *old_state,
@@ -2700,20 +3281,6 @@ static bool hdr_metadata_equal(struct dw_hdmi_qp *hdmi, const struct drm_connect
 	return ret;
 }
 
-static bool check_hdr_color_change(struct drm_connector_state *old_state,
-				   struct drm_connector_state *new_state,
-				   struct dw_hdmi_qp *hdmi)
-{
-	void *data = hdmi->plat_data->phy_data;
-
-	if (!hdr_metadata_equal(hdmi, old_state, new_state)) {
-		hdmi->plat_data->check_hdr_color_change(new_state, data);
-		return true;
-	}
-
-	return false;
-}
-
 static void dw_hdmi_qp_hdcp_disable(struct dw_hdmi_qp *hdmi,
 				    const struct drm_connector_state *conn_state)
 {
@@ -2748,14 +3315,83 @@ static void set_dw_hdmi_hdcp_enable(struct dw_hdmi_qp *hdmi,
 	old_cp = old_state->content_protection;
 	new_cp = new_state->content_protection;
 
+	DRM_DEV_DEBUG_DRIVER(hdmi->dev, "old cp:%llu new cp:%llu\n", old_cp, new_cp);
 	if (old_cp != new_cp) {
 		if (new_cp == DRM_MODE_CONTENT_PROTECTION_DESIRED &&
 		    old_cp == DRM_MODE_CONTENT_PROTECTION_UNDESIRED)
 			dw_hdmi_qp_hdcp_enable(hdmi, new_state);
 		else if (new_cp == DRM_MODE_CONTENT_PROTECTION_UNDESIRED &&
-			 old_cp == DRM_MODE_CONTENT_PROTECTION_DESIRED)
+			 old_cp != DRM_MODE_CONTENT_PROTECTION_UNDESIRED)
 			dw_hdmi_qp_hdcp_disable(hdmi, new_state);
 	}
+}
+
+static bool dovi_vsif_equal(struct dw_hdmi_qp *hdmi)
+{
+	void *data = hdmi->plat_data->phy_data;
+	int ret;
+	u32 vsif[DOVI_VSIF_LEN] = {0};
+
+	if (!hdmi->plat_data->get_dovi_vsif)
+		return true;
+
+	hdmi->plat_data->get_dovi_vsif(data, vsif);
+
+	ret = memcmp(hdmi->dovi_vsif, vsif, DOVI_VSIF_LEN * 4);
+
+	if (ret) {
+		memcpy(hdmi->dovi_vsif, vsif, DOVI_VSIF_LEN * 4);
+		return false;
+	} else {
+		return true;
+	}
+}
+
+static u8 dw_hdmi_qp_state_changed(struct dw_hdmi_qp *hdmi, struct drm_connector *connector,
+				struct drm_atomic_state *state)
+{
+	struct drm_connector_state *old_state =
+		drm_atomic_get_old_connector_state(state, connector);
+	struct drm_connector_state *new_state =
+		drm_atomic_get_new_connector_state(state, connector);
+	void *data = hdmi->plat_data->phy_data;
+	u32 old_enc_in_encoding = hdmi->hdmi_data.enc_in_encoding;
+	u32 old_enc_out_encoding = hdmi->hdmi_data.enc_out_encoding;
+	u32 old_enc_in_bus_format = hdmi->hdmi_data.enc_in_bus_format;
+	u32 old_enc_out_bus_format = hdmi->hdmi_data.enc_out_bus_format;
+
+	if (hdmi->plat_data->update_color_format)
+		hdmi->plat_data->update_color_format(new_state, data);
+	if (hdmi->plat_data->get_enc_in_encoding)
+		hdmi->hdmi_data.enc_in_encoding = hdmi->plat_data->get_enc_in_encoding(data);
+	if (hdmi->plat_data->get_enc_out_encoding)
+		hdmi->hdmi_data.enc_out_encoding = hdmi->plat_data->get_enc_out_encoding(data);
+	if (hdmi->plat_data->get_input_bus_format)
+		hdmi->hdmi_data.enc_in_bus_format = hdmi->plat_data->get_input_bus_format(data);
+	if (hdmi->plat_data->get_output_bus_format)
+		hdmi->hdmi_data.enc_out_bus_format = hdmi->plat_data->get_output_bus_format(data);
+
+	hdmi->hdmi_changed_status = 0;
+
+	if (!dovi_vsif_equal(hdmi))
+		hdmi->hdmi_changed_status |= HDMI_VSIF_CHANGED;
+
+	if (!hdr_metadata_equal(hdmi, old_state, new_state))
+		hdmi->hdmi_changed_status |= HDMI_HDR_STATUS_CHANGED;
+
+	if (old_enc_in_bus_format != hdmi->hdmi_data.enc_in_bus_format ||
+	    old_enc_out_bus_format != hdmi->hdmi_data.enc_out_bus_format ||
+	    old_enc_in_encoding != hdmi->hdmi_data.enc_in_encoding ||
+	    old_enc_out_encoding != hdmi->hdmi_data.enc_out_encoding) {
+		hdmi->hdmi_changed_status |= HDMI_COLOR_FMT_CHANGED;
+		if (hdmi->plat_data->set_prev_bus_format)
+			hdmi->plat_data->set_prev_bus_format(data, old_enc_out_bus_format);
+	}
+
+	if (dw_hdmi_qp_check_output_type_changed(hdmi))
+		hdmi->hdmi_changed_status |= HDMI_OUTPUT_MODE_CHANGED;
+
+	return hdmi->hdmi_changed_status;
 }
 
 static int dw_hdmi_connector_atomic_check(struct drm_connector *connector,
@@ -2851,36 +3487,22 @@ static int dw_hdmi_connector_atomic_check(struct drm_connector *connector,
 			extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, true);
 		}
 
-		drm_scdc_readb(hdmi->ddc, SCDC_TMDS_CONFIG, &val);
+		val = 0;
+		if (dw_hdmi_support_scdc(hdmi, &connector->display_info))
+			drm_scdc_readb(hdmi->ddc, SCDC_TMDS_CONFIG, &val);
 		/* if plug out before hdmi bind, reset hdmi */
 		if (vmode->mtmdsclock >= 340000000 && vmode->mpixelclock <= 600000000 &&
-		    !(val & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40) && !hdmi->force_kernel_output)
+		    !(val & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40) && !hdmi->force_kernel_output &&
+		    hdmi->initialized)
 			hdmi->logo_plug_out = true;
 	}
 
-	if (check_hdr_color_change(old_state, new_state, hdmi) || hdmi->logo_plug_out ||
-	    dw_hdmi_color_changed(connector, state) ||
-	    dw_hdmi_qp_check_output_type_changed(hdmi)) {
+	if (dw_hdmi_qp_state_changed(hdmi, connector, state) || hdmi->logo_plug_out) {
 		u32 mtmdsclk;
 
 		crtc_state = drm_atomic_get_crtc_state(state, crtc);
 		if (IS_ERR(crtc_state))
 			return PTR_ERR(crtc_state);
-
-		if (hdmi->plat_data->update_color_format)
-			hdmi->plat_data->update_color_format(new_state, data);
-		if (hdmi->plat_data->get_enc_in_encoding)
-			hdmi->hdmi_data.enc_in_encoding =
-				hdmi->plat_data->get_enc_in_encoding(data);
-		if (hdmi->plat_data->get_enc_out_encoding)
-			hdmi->hdmi_data.enc_out_encoding =
-				hdmi->plat_data->get_enc_out_encoding(data);
-		if (hdmi->plat_data->get_input_bus_format)
-			hdmi->hdmi_data.enc_in_bus_format =
-				hdmi->plat_data->get_input_bus_format(data);
-		if (hdmi->plat_data->get_output_bus_format)
-			hdmi->hdmi_data.enc_out_bus_format =
-				hdmi->plat_data->get_output_bus_format(data);
 
 		mtmdsclk = hdmi_get_tmdsclock(hdmi, mode.clock);
 		if (hdmi_bus_fmt_is_yuv420(hdmi->hdmi_data.enc_out_bus_format))
@@ -2888,14 +3510,12 @@ static int dw_hdmi_connector_atomic_check(struct drm_connector *connector,
 
 		if (hdmi->hdmi_data.video_mode.mpixelclock == (mode.clock * 1000) &&
 		    hdmi->hdmi_data.video_mode.mtmdsclock == (mtmdsclk * 1000) &&
-		    mode.clock <= 600000 && !hdmi->disabled && !hdmi->logo_plug_out) {
+		    !hdmi->disabled && !hdmi->logo_plug_out) {
 			hdmi->update = true;
 			hdmi_writel(hdmi, 1, PKTSCHED_PKT_CONTROL0);
 			hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN, PKTSCHED_PKT_EN);
 			mdelay(50);
 		} else if (!hdmi->disabled) {
-			if (hdmi->previous_mode.clock > 600000 && mode.clock > 600000)
-				hdmi->frl_switch = true;
 			hdmi->update = false;
 			crtc_state->mode_changed = true;
 			hdmi->logo_plug_out = false;
@@ -2912,14 +3532,42 @@ static void dw_hdmi_connector_atomic_commit(struct drm_connector *connector,
 		container_of(connector, struct dw_hdmi_qp, connector);
 
 	if (hdmi->update) {
-		dw_hdmi_qp_setup(hdmi, hdmi->curr_conn, &hdmi->previous_mode);
+		if (hdmi->hdmi_changed_status & HDMI_COLOR_FMT_CHANGED) {
+			if (hdmi->plat_data->set_grf_cfg)
+				hdmi->plat_data->set_grf_cfg(hdmi->plat_data->phy_data);
+			hdmi_config_AVI(hdmi, connector, &hdmi->previous_mode);
+		}
+		if (hdmi->hdmi_changed_status & HDMI_HDR_STATUS_CHANGED)
+			hdmi_config_drm_infoframe(hdmi, connector);
+
 		msleep(50);
 		hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
 		hdmi->update = false;
 	}
 
-	set_dw_hdmi_hdcp_enable(hdmi, connector, state);
+	if (!hdmi->disabled) {
+		set_dw_hdmi_hdcp_enable(hdmi, connector, state);
+		if (hdmi->hdmi_changed_status & HDMI_VSIF_CHANGED)
+			hdmi_config_vendor_specific_infoframe(hdmi, hdmi->curr_conn,
+							      &hdmi->previous_mode);
+		dw_hdmi_qp_config_vtem_class1(hdmi, hdmi->m_const, hdmi->next_tfr);
+	}
 }
+
+void dw_hdmi_qp_set_quant_range(struct dw_hdmi_qp *hdmi)
+{
+	void *data = hdmi->plat_data->phy_data;
+
+	if (hdmi->disabled)
+		return;
+
+	if (hdmi->plat_data->get_quant_range)
+		hdmi->hdmi_data.quant_range =
+			hdmi->plat_data->get_quant_range(data);
+
+	hdmi_config_AVI(hdmi, hdmi->curr_conn, &hdmi->previous_mode);
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_set_quant_range);
 
 void dw_hdmi_qp_set_output_type(struct dw_hdmi_qp *hdmi, u64 val)
 {
@@ -2959,8 +3607,25 @@ static void dw_hdmi_connector_force(struct drm_connector *connector)
 	mutex_unlock(&hdmi->mutex);
 }
 
+static int drm_hdmi_probe_single_connector_modes(struct drm_connector *connector,
+						 uint32_t maxX, uint32_t maxY)
+{
+	struct dw_hdmi_qp *hdmi =
+		container_of(connector, struct dw_hdmi_qp, connector);
+	struct drm_display_info *info = &connector->display_info;
+	void *data = hdmi->plat_data->phy_data;
+	int ret;
+
+	ret = drm_helper_probe_single_connector_modes(connector, maxX, maxY);
+
+	if (hdmi->plat_data->get_mode_color_caps)
+		hdmi->plat_data->get_mode_color_caps(connector, info, data);
+
+	return ret;
+}
+
 static const struct drm_connector_funcs dw_hdmi_connector_funcs = {
-	.fill_modes = drm_helper_probe_single_connector_modes,
+	.fill_modes = drm_hdmi_probe_single_connector_modes,
 	.detect = dw_hdmi_connector_detect,
 	.destroy = drm_connector_cleanup,
 	.force = dw_hdmi_connector_force,
@@ -3065,8 +3730,6 @@ static void dw_hdmi_qp_bridge_mode_set(struct drm_bridge *bridge,
 
 	mutex_lock(&hdmi->mutex);
 
-	if (!drm_mode_equal(orig_mode, mode))
-		hdmi->frl_switch = false;
 	/* Store the display mode for plugin/DKMS poweron events */
 	drm_mode_copy(&hdmi->previous_mode, mode);
 	if (hdmi->plat_data->split_mode || hdmi->plat_data->dual_connector_split)
@@ -3081,9 +3744,18 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
 	void *data = hdmi->plat_data->phy_data;
 	const struct drm_connector_state *conn_state = hdmi->curr_conn->state;
+	struct dw_hdmi_link_config *link_cfg = NULL;
 
 	if (hdmi->panel)
 		drm_panel_disable(hdmi->panel);
+
+	if (hdmi->plat_data->get_link_cfg)
+		link_cfg = hdmi->plat_data->get_link_cfg(data);
+
+	if (!link_cfg) {
+		dev_err(hdmi->dev, "link_cfg is null\n");
+		return;
+	}
 
 	/* set avmute */
 	hdmi_writel(hdmi, 1, PKTSCHED_PKT_CONTROL0);
@@ -3091,8 +3763,8 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
 
 	dw_hdmi_qp_hdcp_disable(hdmi, conn_state);
 
-	extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, false);
-	handle_plugged_change(hdmi, false);
+	if (hdmi->plat_data->crtc_pre_disable)
+		hdmi->plat_data->crtc_pre_disable(data, bridge->encoder->crtc);
 	mutex_lock(&hdmi->mutex);
 
 	if (hdmi->dclk_en) {
@@ -3103,12 +3775,12 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
 		mutex_unlock(&hdmi->audio_mutex);
 	};
 
-	if (hdmi->phy.ops->disable && !hdmi->frl_switch) {
+	if (hdmi->phy.ops->disable) {
 		hdmi_writel(hdmi, 0, FLT_CONFIG0);
 		hdmi_writel(hdmi, 0, SCRAMB_CONFIG0);
-		/* set sink frl mode disable */
-		if (dw_hdmi_support_scdc(hdmi, &hdmi->curr_conn->display_info))
-			drm_scdc_writeb(hdmi->ddc, 0x31, 0);
+
+		if (hdmi->plat_data->force_frl_rate)
+			hdmi->plat_data->force_frl_rate(data, 0);
 
 		hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
 		hdmi->disabled = true;
@@ -3117,7 +3789,12 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
 	}
 
 	hdmi->curr_conn = NULL;
+	hdmi->update = false;
 	mutex_unlock(&hdmi->mutex);
+
+	cancel_work_sync(&hdmi->flt_work);
+	flush_workqueue(hdmi->workqueue);
+	dw_hdmi_qp_flt_ltsl(hdmi);
 
 	if (hdmi->panel)
 		drm_panel_unprepare(hdmi->panel);
@@ -3130,6 +3807,10 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
 	struct drm_atomic_state *state = old_state->base.state;
 	struct drm_connector *connector;
 	void *data = hdmi->plat_data->phy_data;
+	struct dw_hdmi_link_config *link_cfg = NULL;
+
+	if (hdmi->plat_data->get_link_cfg)
+		link_cfg = hdmi->plat_data->get_link_cfg(data);
 
 	if (hdmi->panel)
 		drm_panel_prepare(hdmi->panel);
@@ -3141,23 +3822,29 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
 	hdmi->curr_conn = connector;
 
 	dw_hdmi_qp_setup(hdmi, hdmi->curr_conn, &hdmi->previous_mode);
-	hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
-	hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN, PKTSCHED_PKT_EN);
+
+	if (link_cfg && !link_cfg->frl_mode) {
+		hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
+		hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN, PKTSCHED_PKT_EN);
+	}
 	mutex_unlock(&hdmi->mutex);
 
 	if (!hdmi->dclk_en) {
 		mutex_lock(&hdmi->audio_mutex);
 		if (hdmi->plat_data->dclk_set)
 			hdmi->plat_data->dclk_set(data, true, hdmi->vp_id);
+		if (hdmi->plat_data->crtc_post_enable)
+			hdmi->plat_data->crtc_post_enable(data, bridge->encoder->crtc);
 		hdmi->dclk_en = true;
 		mutex_unlock(&hdmi->audio_mutex);
 	}
+
+	if (link_cfg && link_cfg->frl_mode)
+		queue_work(hdmi->workqueue, &hdmi->flt_work);
+
 	dw_hdmi_qp_init_audio_infoframe(hdmi);
 	dw_hdmi_qp_audio_enable(hdmi);
 	hdmi_clk_regenerator_update_pixel_clock(hdmi);
-
-	extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, true);
-	handle_plugged_change(hdmi, true);
 
 	if (hdmi->panel)
 		drm_panel_enable(hdmi->panel);
@@ -3747,10 +4434,13 @@ static void dw_hdmi_qp_hdcp14_get_mem(struct dw_hdmi_qp *hdmi, u8 *data, u32 len
 		/* read ksv list */
 		if (i < ksv_len)
 			val = readl(hdmi->hdcp14_mem + HDMI_HDCP14_MEM_KSV0 + i * 4);
-		/* read bstatus */
+		/*
+		 * read bstatus, if device count is 0, bstatus save in external
+		 * memory is error, we need to read bstatus via ddc
+		 */
 		else if (i < len - SHAMAX - M0_LEN)
-			val = readl(hdmi->hdcp14_mem + HDMI_HDCP14_MEM_BSTATUS0 +
-				    (i - ksv_len) * 4);
+			hdcp_ddc_read(hdmi->ddc, HDMI_HDCP_ADDR, 0x41 + i - ksv_len,
+				      &val);
 		/* read M0 */
 		else if (i < len - SHAMAX)
 			val = readl(hdmi->hdcp14_mem + HDMI_HDCP14_MEM_M0_1 +
@@ -3973,33 +4663,56 @@ static struct dw_hdmi_qp *dw_hdmi_qp_probe(struct platform_device *pdev,
 	hdmi_writel(hdmi, hdmi->refclk_rate, TIMER_BASE_CONFIG0);
 	hdmi->logo_plug_out = false;
 	if (hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data) == connector_status_connected &&
-	    hdmi_readl(hdmi, I2CM_INTERFACE_CONTROL0)) {
+	    hdmi_readl(hdmi, I2CM_INTERFACE_CONTROL0) &&
+	    (hdmi_readl(hdmi, CMU_STATUS) & HDMI_CTRL_CLK_EN) == HDMI_CTRL_CLK_EN) {
 		hdmi->initialized = true;
 		hdmi->disabled = false;
 	}
 
 	hdmi->sink_is_hdmi = true;
 
+	/* frl training max ffe level */
+	if (of_property_read_u32(np, "max-ffe-lv", &hdmi->max_ffe_lv)) {
+		hdmi->max_ffe_lv = 0;
+	} else if (hdmi->max_ffe_lv > 3) {
+		dev_err(hdmi->dev, "dts max ffe level is %d, out of allowed range of 0 to 3\n",
+			hdmi->max_ffe_lv);
+		return ERR_PTR(-EINVAL);
+	}
+
 	/* If DDC bus is not specified, try to register HDMI I2C bus */
 	if (!hdmi->ddc) {
 		hdmi->ddc = dw_hdmi_i2c_adapter(hdmi);
-		if (IS_ERR(hdmi->ddc))
-			hdmi->ddc = NULL;
+		if (IS_ERR(hdmi->ddc)) {
+			dev_err(hdmi->dev, "register HDMI I2C bus failed\n");
+			return ERR_PTR(-ENOMEM);
+		}
+
 		/*
 		 * Read high and low time from device tree. If not available use
-		 * the default timing scl clock rate is about 99.6KHz.
+		 * the default timing scl clock rate is about 100KHz.
 		 */
 		if (of_property_read_u32(np, "ddc-i2c-scl-high-time-ns",
 					 &hdmi->i2c->scl_high_ns))
-			hdmi->i2c->scl_high_ns = 4708;
+			hdmi->i2c->scl_high_ns = 5000;
 		if (of_property_read_u32(np, "ddc-i2c-scl-low-time-ns",
 					 &hdmi->i2c->scl_low_ns))
-			hdmi->i2c->scl_low_ns = 4916;
-	}
+			hdmi->i2c->scl_low_ns = 5000;
 
-	/* Reset HDMI DDC I2C master controller and mute I2CM interrupts */
-	if (hdmi->i2c)
+		/* limit scl freq from 10KHz to 100KHz */
+		if (hdmi->i2c->scl_high_ns < 5000 || hdmi->i2c->scl_high_ns > 50000) {
+			dev_err(hdmi->dev, "scl_high_ns is out of range, set to 5000\n");
+			hdmi->i2c->scl_high_ns = 5000;
+		}
+
+		if (hdmi->i2c->scl_low_ns < 5000 || hdmi->i2c->scl_low_ns > 50000) {
+			dev_err(hdmi->dev, "scl_low_ns is out of range, set to 5000\n");
+			hdmi->i2c->scl_low_ns = 5000;
+		}
+
+		/* Reset HDMI DDC I2C master controller and mute I2CM interrupts */
 		dw_hdmi_i2c_init(hdmi);
+	}
 
 	init_completion(&hdmi->flt_cmp);
 	init_completion(&hdmi->earc_cmp);
@@ -4108,6 +4821,9 @@ static struct dw_hdmi_qp *dw_hdmi_qp_probe(struct platform_device *pdev,
 		}
 	}
 
+	hdmi->workqueue = create_workqueue("dw_hdmi_flt_queue");
+	INIT_WORK(&hdmi->flt_work, dw_hdmi_qp_flt_work);
+
 	return hdmi;
 
 err_ddc:
@@ -4129,6 +4845,10 @@ err_ddc:
 
 static void dw_hdmi_qp_remove(struct dw_hdmi_qp *hdmi)
 {
+	cancel_work_sync(&hdmi->flt_work);
+	flush_workqueue(hdmi->workqueue);
+	destroy_workqueue(hdmi->workqueue);
+
 	if (hdmi->avp_irq)
 		disable_irq(hdmi->avp_irq);
 
@@ -4241,7 +4961,8 @@ void dw_hdmi_qp_suspend(struct device *dev, struct dw_hdmi_qp *hdmi)
 		disable_irq(hdmi->earc_irq);
 
 	pinctrl_pm_select_sleep_state(dev);
-	drm_connector_update_edid_property(&hdmi->connector, NULL);
+	if (!hdmi->next_bridge)
+		drm_connector_update_edid_property(&hdmi->connector, NULL);
 }
 EXPORT_SYMBOL_GPL(dw_hdmi_qp_suspend);
 

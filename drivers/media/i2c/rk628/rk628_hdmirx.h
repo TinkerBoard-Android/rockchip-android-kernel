@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (c) 2020 Rockchip Electronics Co. Ltd.
+ * Copyright (c) 2020 Rockchip Electronics Co., Ltd.
  *
  * Author: Shunqing Chen <csq@rock-chips.com>
  */
@@ -8,12 +8,15 @@
 #ifndef __RK628_HDMIRX_H
 #define __RK628_HDMIRX_H
 
+#include <drm/drm_mode.h>
+#include <linux/hdmi.h>
 #include <linux/gpio/consumer.h>
 #include <media/cec.h>
 #include <media/cec-notifier.h>
 #include <media/v4l2-dv-timings.h>
 
 #include "rk628.h"
+#include "rk628_cru.h"
 
 /* --------- EDID and HDCP KEY ------- */
 #define EDID_BASE			0x000a0000
@@ -243,6 +246,8 @@
 #define PFIFO_STORE_GCP(x)		UPDATE(x, 17, 17)
 #define PFIFO_STORE_ACR_MASK		BIT(16)
 #define PFIFO_STORE_ACR(x)		UPDATE(x, 16, 16)
+#define GCPFORCE_CLRAVMUTE_MASK		BIT(14)
+#define GCPFORCE_CLRAVMUTE(x)		UPDATE(x, 14, 14)
 #define GCPFORCE_SETAVMUTE_MASK		BIT(13)
 #define GCPFORCE_SETAVMUTE(x)		UPDATE(x, 13, 13)
 #define PDEC_BCH_EN_MASK		BIT(0)
@@ -258,6 +263,8 @@
 #define DVI_DET				BIT(28)
 #define HDMI_RX_PDEC_GCP_AVMUTE		(HDMI_RX_BASE + 0x0380)
 #define PKTDEC_GCP_CD_MASK		GENMASK(7, 4)
+#define PKTDEC_GCP_SETAVMUTE_MASK	GENMASK(1, 1)
+#define PKTDEC_GCP_CLRAVMUTE_MASK	GENMASK(0, 0)
 #define HDMI_RX_PDEC_AVI_HB		(HDMI_RX_BASE + 0x03a0)
 #define HDMI_RX_PDEC_AVI_PB		(HDMI_RX_BASE + 0x03a4)
 #define VID_IDENT_CODE_VIC7		BIT(31)
@@ -275,6 +282,16 @@
 #define HDMI_RX_PDEC_AIF_CTRL		(HDMI_RX_BASE + 0x03c0)
 #define FC_LFE_EXCHG(x)			UPDATE(x, 18, 18)
 #define HDMI_RX_PDEC_AIF_PB0		(HDMI_RX_BASE + 0x03c8)
+#define HDMI_RX_PDEC_GMD_HB0		(HDMI_RX_BASE + 0x03d0)
+#define HDMI_RX_PDEC_GMD_PB0		(HDMI_RX_BASE + 0x03d4)
+#define HDMI_RX_PDEC_DRM_HB		(HDMI_RX_BASE + 0x04c0)
+#define HDMI_RX_PDEC_DRM_PAYLOAD0	(HDMI_RX_BASE + 0x04c4)
+#define HDMI_RX_PDEC_DRM_PAYLOAD1	(HDMI_RX_BASE + 0x04c8)
+#define HDMI_RX_PDEC_DRM_PAYLOAD2	(HDMI_RX_BASE + 0x04cc)
+#define HDMI_RX_PDEC_DRM_PAYLOAD3	(HDMI_RX_BASE + 0x04d0)
+#define HDMI_RX_PDEC_DRM_PAYLOAD4	(HDMI_RX_BASE + 0x04d4)
+#define HDMI_RX_PDEC_DRM_PAYLOAD5	(HDMI_RX_BASE + 0x04d8)
+#define HDMI_RX_PDEC_DRM_PAYLOAD6	(HDMI_RX_BASE + 0x04dc)
 
 #define HDMI_RX_HDMI20_CONTROL		(HDMI_RX_BASE + 0x0800)
 #define PVO1UNMUTE(x)			UPDATE(x, 29, 29)
@@ -436,13 +453,17 @@
 
 #define HDMIRX_GET_TIMING_CNT		20
 #define HDMIRX_MODETCLK_CNT_NUM		1000
-#define HDMIRX_MODETCLK_HZ		49500000
+#define HDMIRX_MODETCLK_HZ		(CPLL_REF_CLK / 24)
 
 #define EDID_NUM_BLOCKS_MAX		2
 #define EDID_BLOCK_SIZE			128
 
 #define RK628_CSI_LINK_FREQ_LOW		350000000
 #define RK628_CSI_LINK_FREQ_HIGH	650000000
+#define RK628_CSI_LINK_FREQ_350M	350000000
+#define RK628_CSI_LINK_FREQ_450M	450000000
+#define RK628_CSI_LINK_FREQ_650M	650000000
+#define RK628_CSI_LINK_FREQ_750M	750000000
 #define RK628_CSI_LINK_FREQ_925M	925000000
 #define RK628_CSI_PIXEL_RATE_LOW	400000000
 #define RK628_CSI_PIXEL_RATE_HIGH	600000000
@@ -454,7 +475,6 @@
 #define CSITX_ERR_RETRY_TIMES		3
 
 #define USE_4_LANES			4
-#define YUV422_8BIT			0x1e
 
 #define SCDC_CED_ERR_CNT		0xfff
 
@@ -464,6 +484,12 @@ enum bus_format {
 	BUS_FMT_YUV444 = 2,
 	BUS_FMT_YUV420 = 3,
 	BUS_FMT_UNKNOWN,
+};
+
+enum lock_status {
+	LOCK_OK = 0,
+	LOCK_FAIL = 1,
+	LOCK_RESET = 2,
 };
 
 struct hdcp_keys {
@@ -534,8 +560,11 @@ int rk628_hdmirx_get_timings(struct rk628 *rk628,
 u8 rk628_hdmirx_get_range(struct rk628 *rk628);
 u8 rk628_hdmirx_get_color_space(struct rk628 *rk628);
 int rk628_hdmirx_get_hdcp_enc_status(struct rk628 *rk628);
+int rk628_hdmirx_get_hdr_matedata(struct rk628 *rk628,
+				  struct hdr_metadata_infoframe *hdmi_metadata);
 void rk628_hdmirx_controller_reset(struct rk628 *rk628);
 bool rk628_hdmirx_scdc_ced_err(struct rk628 *rk628);
+bool rk628_hdmirx_is_locked(struct rk628 *rk628);
 bool rk628_hdmirx_is_signal_change_ists(struct rk628 *rk628, u32 md_ints, u32 pdec_ints);
 
 void rk628_hdmirx_cec_irq(struct rk628 *rk628, struct rk628_hdmirx_cec *cec);

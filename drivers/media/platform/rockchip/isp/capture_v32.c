@@ -348,6 +348,12 @@ static const struct capture_fmt luma_fmts[] = {
 	},
 };
 
+static struct stream_config rkisp_luma_stream_config = {
+	.fmts = luma_fmts,
+	.fmt_size = ARRAY_SIZE(luma_fmts),
+	.frame_end_id = 0,
+};
+
 static struct stream_config rkisp_sp_stream_config_lite = {
 	/* constraints */
 	.max_rsz_width = CIF_ISP_INPUT_W_MAX_V32_L,
@@ -408,12 +414,6 @@ static struct stream_config rkisp_sp_stream_config_lite = {
 		.y_base_ad_shd = CIF_MI_SP_Y_BASE_AD_SHD,
 		.y_pic_size = ISP3X_MI_SP_WR_Y_PIC_SIZE,
 	},
-};
-
-static struct stream_config rkisp_luma_stream_config = {
-	.fmts = luma_fmts,
-	.fmt_size = ARRAY_SIZE(luma_fmts),
-	.frame_end_id = 0,
 };
 
 static struct stream_config rkisp_bp_stream_config = {
@@ -853,6 +853,7 @@ static int sp_config_mi(struct rkisp_stream *stream)
 {
 	struct rkisp_device *dev = stream->ispdev;
 	struct v4l2_pix_format_mplane *out_fmt = &stream->out_fmt;
+	struct capture_fmt *fmt = &stream->out_isp_fmt;
 	struct ispsd_out_fmt *input_isp_fmt =
 			rkisp_get_ispsd_out_fmt(&dev->isp_sdev);
 	u32 sp_in_fmt, val, mask;
@@ -867,7 +868,8 @@ static int sp_config_mi(struct rkisp_stream *stream)
 	* NOTE: plane_fmt[0].sizeimage is total size of all planes for single
 	* memory plane formats, so calculate the size explicitly.
 	*/
-	val = stream->u.sp.y_stride;
+	val = out_fmt->plane_fmt[0].bytesperline;
+	val /= DIV_ROUND_UP(fmt->bpp[0], 8);
 	rkisp_unite_write(dev, ISP3X_MI_SP_WR_Y_LLENGTH, val, false);
 	val *= out_fmt->height;
 	rkisp_unite_write(dev, stream->config->mi.y_pic_size, val, false);
@@ -1287,7 +1289,6 @@ static int set_mirror_flip(struct rkisp_stream *stream)
 		val = ISP32_MP_WR_V_FLIP;
 		if (dev->cap_dev.wrap_line) {
 			stream->is_flip = false;
-			v4l2_warn(&dev->v4l2_dev, "flip not support width wrap function\n");
 			return -EINVAL;
 		}
 	}
@@ -1529,9 +1530,10 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	/* STREAM_VIR or STREAM_MP wrap buf from rockit */
 	if (stream->id == RKISP_STREAM_VIR ||
 	    (stream->id == RKISP_STREAM_MP && dev->cap_dev.wrap_line &&
-	     !stream->dummy_buf.mem_priv && stream->dummy_buf.dma_addr))
+	     !stream->dummy_buf.mem_priv && stream->dummy_buf.dma_addr)) {
+		set_mirror_flip(stream);
 		return 0;
-
+	}
 	if (dev->cap_dev.is_done_early &&
 	    (state == FRAME_IRQ || state == FRAME_WORK)) {
 		/* skip mainpath wrap mode */
@@ -1579,26 +1581,25 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		if (!ns)
 			ns = rkisp_time_get_ns(dev);
 		buf->vb.sequence = i;
-		buf->vb.vb2_buf.timestamp = ns;
+		vb2_buf->timestamp = ns;
 		ns = rkisp_time_get_ns(dev);
 		stream->dbg.interval = ns - stream->dbg.timestamp;
-		stream->dbg.delay = ns - dev->isp_sdev.frm_timestamp;
+		stream->dbg.delay = ns - vb2_buf->timestamp;
 		stream->dbg.timestamp = ns;
 		stream->dbg.id = i;
 
-		if (vb2_buf->memory) {
-			if (vir->streaming && vir->conn_id == stream->id) {
-				spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-				list_add_tail(&buf->queue,
-					      &dev->cap_dev.vir_cpy.queue);
-				spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-				if (!completion_done(&dev->cap_dev.vir_cpy.cmpl))
-					complete(&dev->cap_dev.vir_cpy.cmpl);
-			} else {
-				rkisp_stream_buf_done(stream, buf);
-			}
+		if (vir->streaming && vir->conn_id == stream->id) {
+			spin_lock_irqsave(&vir->vbq_lock, lock_flags);
+			list_add_tail(&buf->queue,
+					  &dev->cap_dev.vir_cpy.queue);
+			spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
+			if (!completion_done(&dev->cap_dev.vir_cpy.cmpl))
+				complete(&dev->cap_dev.vir_cpy.cmpl);
 		} else {
-			rkisp_rockit_buf_done(stream, ROCKIT_DVBM_END);
+			if (vb2_buf->memory)
+				rkisp_stream_buf_done(stream, buf);
+			else
+				rkisp_rockit_buf_done(stream, ROCKIT_DVBM_END, buf);
 		}
 	}
 
@@ -1840,7 +1841,7 @@ static void rkisp_destroy_dummy_buf(struct rkisp_stream *stream)
 
 	if (!dev->cap_dev.wrap_line || stream->id != RKISP_STREAM_MP)
 		return;
-	rkisp_dvbm_deinit();
+	rkisp_dvbm_deinit(dev);
 	rkisp_free_buffer(dev, &stream->dummy_buf);
 	stream->dummy_buf.dma_addr = 0;
 }
@@ -1935,103 +1936,10 @@ end:
 	mutex_unlock(&dev->hw_dev->dev_lock);
 
 	if (dev->is_pre_on && stream->id == RKISP_STREAM_MP) {
-		dev->is_rdbk_auto = false;
 		dev->is_pre_on = false;
-		v4l2_subdev_call(dev->active_sensor->sd, video, s_stream, false);
-		dev->pipe.close(&dev->pipe);
+		dev->params_vdev.first_cfg_params = false;
 		v4l2_pipeline_pm_put(&stream->vnode.vdev.entity);
 	}
-}
-
-static void vir_cpy_image(struct work_struct *work)
-{
-	struct rkisp_vir_cpy *cpy =
-	container_of(work, struct rkisp_vir_cpy, work);
-	struct rkisp_stream *vir = cpy->stream;
-	struct rkisp_buffer *src_buf = NULL;
-	unsigned long lock_flags = 0;
-	u32 i;
-
-	v4l2_dbg(1, rkisp_debug, &vir->ispdev->v4l2_dev,
-		 "%s enter\n", __func__);
-
-	vir->streaming = true;
-	spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-	if (!list_empty(&cpy->queue)) {
-		src_buf = list_first_entry(&cpy->queue,
-				struct rkisp_buffer, queue);
-		list_del(&src_buf->queue);
-	}
-	spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-
-	while (src_buf || vir->streaming) {
-		if (vir->stopping || !vir->streaming)
-			goto end;
-
-		if (!src_buf)
-			wait_for_completion(&cpy->cmpl);
-
-		vir->frame_end = false;
-		spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-
-		if (!src_buf && !list_empty(&cpy->queue)) {
-			src_buf = list_first_entry(&cpy->queue,
-					struct rkisp_buffer, queue);
-			list_del(&src_buf->queue);
-		}
-
-		if (src_buf && !vir->curr_buf && !list_empty(&vir->buf_queue)) {
-			vir->curr_buf = list_first_entry(&vir->buf_queue,
-					struct rkisp_buffer, queue);
-			list_del(&vir->curr_buf->queue);
-		}
-		spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-
-		if (!vir->curr_buf || !src_buf)
-			goto end;
-
-		for (i = 0; i < vir->out_isp_fmt.mplanes; i++) {
-			u32 payload_size = vir->out_fmt.plane_fmt[i].sizeimage;
-			void *src = vb2_plane_vaddr(&src_buf->vb.vb2_buf, i);
-			void *dst = vb2_plane_vaddr(&vir->curr_buf->vb.vb2_buf, i);
-
-			if (!src || !dst)
-				break;
-			vb2_set_plane_payload(&vir->curr_buf->vb.vb2_buf, i, payload_size);
-			memcpy(dst, src, payload_size);
-		}
-
-		vir->curr_buf->vb.sequence = src_buf->vb.sequence;
-		vir->curr_buf->vb.vb2_buf.timestamp = src_buf->vb.vb2_buf.timestamp;
-		vb2_buffer_done(&vir->curr_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		vir->curr_buf = NULL;
-end:
-		if (src_buf)
-			vb2_buffer_done(&src_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		src_buf = NULL;
-		spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-
-		if (!list_empty(&cpy->queue)) {
-			src_buf = list_first_entry(&cpy->queue,
-					struct rkisp_buffer, queue);
-			list_del(&src_buf->queue);
-		} else if (vir->stopping) {
-			vir->streaming = false;
-		}
-
-		spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-	}
-
-	vir->frame_end = true;
-
-	if (vir->stopping) {
-		vir->stopping = false;
-		vir->streaming = false;
-		wake_up(&vir->done);
-	}
-
-	v4l2_dbg(1, rkisp_debug, &vir->ispdev->v4l2_dev,
-		 "%s exit\n", __func__);
 }
 
 static int rkisp_stream_start(struct rkisp_stream *stream)
@@ -2096,7 +2004,7 @@ rkisp_start_streaming(struct vb2_queue *queue, unsigned int count)
 		struct rkisp_stream *t = &dev->cap_dev.stream[stream->conn_id];
 
 		if (t->streaming) {
-			INIT_WORK(&dev->cap_dev.vir_cpy.work, vir_cpy_image);
+			INIT_WORK(&dev->cap_dev.vir_cpy.work, rkisp_stream_vir_cpy_image);
 			init_completion(&dev->cap_dev.vir_cpy.cmpl);
 			INIT_LIST_HEAD(&dev->cap_dev.vir_cpy.queue);
 			dev->cap_dev.vir_cpy.stream = stream;
@@ -2342,11 +2250,14 @@ int rkisp_register_stream_v32(struct rkisp_device *dev)
 	ret = rkisp_stream_init(dev, RKISP_STREAM_SP);
 	if (ret < 0)
 		goto err_free_mp;
+	ret = rkisp_stream_init(dev, RKISP_STREAM_VIR);
+	if (ret < 0)
+		goto err_free_sp;
 
 	if (dev->isp_ver == ISP_V32) {
 		ret = rkisp_stream_init(dev, RKISP_STREAM_BP);
 		if (ret < 0)
-			goto err_free_sp;
+			goto err_free_vir;
 		ret = rkisp_stream_init(dev, RKISP_STREAM_MPDS);
 		if (ret < 0)
 			goto err_free_bp;
@@ -2358,10 +2269,6 @@ int rkisp_register_stream_v32(struct rkisp_device *dev)
 			goto err_free_bpds;
 		rkisp_dvbm_get(dev);
 		rkisp_rockit_dev_init(dev);
-	} else {
-		ret = rkisp_stream_init(dev, RKISP_STREAM_VIR);
-		if (ret < 0)
-			goto err_free_sp;
 	}
 	return 0;
 err_free_bpds:
@@ -2370,6 +2277,8 @@ err_free_mpds:
 	rkisp_unregister_stream_vdev(&cap_dev->stream[RKISP_STREAM_MPDS]);
 err_free_bp:
 	rkisp_unregister_stream_vdev(&cap_dev->stream[RKISP_STREAM_BP]);
+err_free_vir:
+	rkisp_unregister_stream_vdev(&cap_dev->stream[RKISP_STREAM_VIR]);
 err_free_sp:
 	rkisp_unregister_stream_vdev(&cap_dev->stream[RKISP_STREAM_SP]);
 err_free_mp:
@@ -2387,6 +2296,8 @@ void rkisp_unregister_stream_v32(struct rkisp_device *dev)
 	rkisp_unregister_stream_vdev(stream);
 	stream = &cap_dev->stream[RKISP_STREAM_SP];
 	rkisp_unregister_stream_vdev(stream);
+	stream = &cap_dev->stream[RKISP_STREAM_VIR];
+	rkisp_unregister_stream_vdev(stream);
 	if (dev->isp_ver == ISP_V32) {
 		stream = &cap_dev->stream[RKISP_STREAM_BP];
 		rkisp_unregister_stream_vdev(stream);
@@ -2397,9 +2308,6 @@ void rkisp_unregister_stream_v32(struct rkisp_device *dev)
 		stream = &cap_dev->stream[RKISP_STREAM_LUMA];
 		rkisp_unregister_stream_vdev(stream);
 		rkisp_rockit_dev_deinit();
-	} else {
-		stream = &cap_dev->stream[RKISP_STREAM_VIR];
-		rkisp_unregister_stream_vdev(stream);
 	}
 }
 
@@ -2453,11 +2361,12 @@ void rkisp_mi_v32_isr(u32 mis_val, struct rkisp_device *dev)
 			}
 		} else if (stream->id == RKISP_STREAM_MP && dev->cap_dev.wrap_line) {
 			ns = rkisp_time_get_ns(dev);
-			rkisp_dmarx_get_frame(dev, &seq, NULL, NULL, true);
 			stream->dbg.interval = ns - stream->dbg.timestamp;
-			stream->dbg.delay = ns - dev->isp_sdev.frm_timestamp;
 			stream->dbg.timestamp = ns;
+			rkisp_dmarx_get_frame(dev, &seq, NULL, &ns, true);
+			stream->dbg.delay = stream->dbg.timestamp - ns;
 			stream->dbg.id = seq;
+			set_mirror_flip(stream);
 		} else {
 			mi_frame_end(stream, FRAME_IRQ);
 		}

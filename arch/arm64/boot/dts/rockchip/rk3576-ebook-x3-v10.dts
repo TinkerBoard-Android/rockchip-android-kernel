@@ -208,6 +208,7 @@
 
 	wireless_bluetooth: wireless-bluetooth {
 		compatible = "bluetooth-platdata";
+		bt_port = "/dev/ttyS4";
 		clocks = <&hym8563>;
 		clock-names = "ext_clock";
 		uart_rts_gpios = <&gpio1 RK_PC2 GPIO_ACTIVE_LOW>;
@@ -229,6 +230,12 @@
 		WIFI,poweren_gpio = <&gpio1 RK_PC6 GPIO_ACTIVE_HIGH>;
 		status = "okay";
 	};
+};
+
+&bus_a72 {
+	bus-supply = <&vdd_logic_s0>;
+	pvtm-supply = <&vdd_logic_s0>;
+	status = "okay";
 };
 
 &combphy0_ps {
@@ -622,6 +629,7 @@
 &pcie0 {
 	reset-gpios = <&gpio1 RK_PC1 GPIO_ACTIVE_HIGH>;
 	rockchip,skip-scan-in-resume;
+	rockchip,s2r-perst-inactive-ms = <1>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&wifi_poweren_gpio>;
 	status = "okay";
@@ -629,12 +637,15 @@
 
 &pdm1 {
 	status = "okay";
-	pinctrl-0 = <&pdm1m1_clk0
-		     &pdm1m1_clk1
-		     &pdm1m1_sdi0
+	pinctrl-names = "default", "idle", "clk";
+	pinctrl-0 = <&pdm1m1_sdi0
 		     &pdm1m1_sdi1
 		     &pdm1m1_sdi2
 		     &pdm1m1_sdi3>;
+	pinctrl-1 = <&pdm1m1_clk0_idle
+		     &pdm1m1_clk1_idle>;
+	pinctrl-2 = <&pdm1m1_clk0
+		     &pdm1m1_clk1>;
 };
 
 &pinctrl {
