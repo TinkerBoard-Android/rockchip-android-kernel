@@ -8801,7 +8801,6 @@ vop2_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 
 	if (mode->hdisplay > vp_data->max_output.width)
 		return MODE_BAD_HVALUE;
-	}
 
 	if (mode->flags & DRM_MODE_FLAG_DBLCLK || vcstate->output_if & VOP_OUTPUT_IF_BT656)
 		request_clock *= 2;

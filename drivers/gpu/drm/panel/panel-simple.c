@@ -46,7 +46,7 @@
 #include <drm/drm_panel.h>
 #include <drm/display/drm_dsc.h>
 
-#include "panel-simple.h"
+#include "../rockchip/rockchip_drm_drv.h"
 #include "../bridge/sn65dsi8x/sn65dsi86.h"
 
 #if IS_ENABLED(CONFIG_DRM_I2C_SN65DSI86)
@@ -610,22 +610,6 @@ static int panel_simple_regulator_disable(struct panel_simple *p)
 	return 0;
 }
 
-static int panel_simple_loader_protect(struct rockchip_drm_sub_dev *sub_dev, bool on)
-{
-	struct panel_simple *p = container_of(sub_dev, struct panel_simple, sub_dev);
-	int err;
-	printk("%s\n", __func__);
-	err = pm_runtime_get_sync(panel->dev);
-	if (err < 0) {
-		pm_runtime_put_autosuspend(panel->dev);
-		return err;
-	}
-
-	p->prepared = true;
-	p->enabled = true;
-
-	return 0;
-}
 
 static int panel_simple_disable(struct drm_panel *panel)
 {
@@ -1357,7 +1341,7 @@ free_ddc:
 	return err;
 }
 
-static void panel_simple_remove(struct device *dev)
+static void panel_simple_shutdown(struct device *dev)
 {
 	struct panel_simple *panel = dev_get_drvdata(dev);
 
@@ -1366,6 +1350,13 @@ static void panel_simple_remove(struct device *dev)
 	drm_panel_remove(&panel->base);
 	drm_panel_disable(&panel->base);
 	drm_panel_unprepare(&panel->base);
+}
+
+static void panel_simple_remove(struct device *dev)
+{
+	struct panel_simple *panel = dev_get_drvdata(dev);
+
+	panel_simple_shutdown(dev);
 
 	pm_runtime_dont_use_autosuspend(dev);
 	pm_runtime_disable(dev);
@@ -1373,13 +1364,6 @@ static void panel_simple_remove(struct device *dev)
 		put_device(&panel->ddc->dev);
 }
 
-static void panel_simple_shutdown(struct device *dev)
-{
-	struct panel_simple *panel = dev_get_drvdata(dev);
-
-	drm_panel_disable(&panel->base);
-	drm_panel_unprepare(&panel->base);
-}
 
 static const struct drm_display_mode ampire_am_1280800n3tzqw_t00h_mode = {
 	.clock = 71100,
