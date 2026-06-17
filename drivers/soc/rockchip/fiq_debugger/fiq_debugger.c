@@ -1566,7 +1566,7 @@ static int fiq_debugger_probe(struct platform_device *pdev)
 			pr_err("%s: could not install nmi irq handler\n", __func__);
 			irq_clear_status_flags(state->uart_irq, IRQ_NOAUTOEN);
 			ret = request_irq(state->uart_irq, fiq_debugger_uart_irq,
-					  IRQF_NO_SUSPEND | IRQF_NOBALANCING | IRQF_NO_THREAD, "debug", state);
+					  IRQF_NOBALANCING | IRQF_NO_THREAD, "debug", state);
 		} else {
 			enable_nmi(state->uart_irq);
 		}
@@ -1578,8 +1578,11 @@ static int fiq_debugger_probe(struct platform_device *pdev)
 
 		/* for irq-only mode, we want this irq to wake us up, if it
 		 * can.
+		 * NOTE: enable_irq_wake() is not called here because uart_irq
+		 * is registered with IRQF_NO_SUSPEND, which conflicts with
+		 * wakeup source and causes "misconfigured IRQ" on suspend.
+		 * Use wakeup_irq instead if wake-from-suspend is needed.
 		 */
-		enable_irq_wake(state->uart_irq);
 
 		ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
 						"soc/fiq_debugger",
