@@ -1248,14 +1248,16 @@ static int rtw_pci_resume(struct pci_dev *pdev)
 #ifdef CONFIG_RESUME_IN_WORKQUEUE
 		rtw_resume_in_workqueue(pwrpriv);
 #else
-		if (rtw_is_earlysuspend_registered(pwrpriv)) {
-			/* jeff: bypass resume here, do in late_resume */
-			rtw_set_do_late_resume(pwrpriv, _TRUE);
-		} else {
-			rtw_resume_lock_suspend();
-			err = rtw_resume_process(padapter);
-			rtw_resume_unlock_suspend();
-		}
+		/*
+		 * Rockchip: late_resume (rockchip_request_late_resume) may run
+		 * BEFORE this async PCI resume callback, so deferring to
+		 * rtw_late_resume leaves do_late_resume set forever and
+		 * bInSuspend never cleared. Always resume right here.
+		 */
+		rtw_set_do_late_resume(pwrpriv, _FALSE);
+		rtw_resume_lock_suspend();
+		err = rtw_resume_process(padapter);
+		rtw_resume_unlock_suspend();
 #endif
 	}
 
