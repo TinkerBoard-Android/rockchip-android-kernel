@@ -201,9 +201,15 @@ static int lte_resume(struct platform_device *pdev)
 	if (pdata) {
 		LOG("%s: 4g modem warn reset.\n", __func__);
 		if (pdata->reset_gpio) {
-			gpiod_direction_output(pdata->reset_gpio, 1);
-			msleep(400);
+			/*
+			 * The running state is reset_gpio = 1 (see
+			 * modem_poweron_off()), so pulse it away from that
+			 * state and put it back, otherwise the module is
+			 * left in reset after resume.
+			 */
 			gpiod_direction_output(pdata->reset_gpio, 0);
+			msleep(400);
+			gpiod_direction_output(pdata->reset_gpio, 1);
 		}
 	}
 	return 0;
